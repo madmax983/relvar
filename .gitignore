@@ -1,2 +1,8 @@
 /target
 .claude/
+
+# Scratch output from coverage and patch tools
+tarpaulin-report.html
+coverage*.txt
+*.orig
+*.rej
