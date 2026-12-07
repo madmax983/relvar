@@ -5,6 +5,7 @@ mod common;
 mod corruption;
 mod delete;
 mod gc;
+mod heading_cache;
 mod insert;
 mod key_index;
 mod mem_device;

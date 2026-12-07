@@ -24,7 +24,10 @@ use super::page::{PAGE_SIZE, Page, PageError, PageId};
 use crate::device::FileBlockDevice;
 use crate::mvcc::{MvccError, VersionPool};
 use relvar_core::types::RelationType;
-use relvar_core::values::{Relation, Tuple};
+use relvar_core::types::TupleType;
+use relvar_core::values::{Relation, ScalarValue, Tuple};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 // Slotted-page types, wire formats, and codecs live in the no_std storage
 // core; the heap file only adds tuple serde and page-management policy.
 // (Private `use` items are visible to the child test modules via `::*`.)
@@ -55,6 +58,55 @@ where
     T: Deserialize<'a>,
 {
     postcard::from_bytes(data).map_err(|e| HeapError::Serialization(e.to_string()))
+}
+
+/// Decodes stored tuples that share a heading without re-decoding it.
+///
+/// A stored tuple is the postcard encoding of `Tuple`: its heading
+/// (`TupleType`) followed by its values. Every tuple of a relvar normally has
+/// the same heading, so decoding it again for each tuple (a `BTreeMap` with a
+/// `String` per attribute, wrapped in a new `Arc`) and freeing it afterwards
+/// was about 28% of a scan's instructions (issue #1248).
+///
+/// The cache keeps the encoded bytes of the last heading it decoded and the
+/// decoded heading itself. When a record starts with those exact bytes, its
+/// heading is that same value (postcard decoding reads a prefix
+/// deterministically), so only the values are decoded and the tuple shares the
+/// cached `Arc`. Any other record is decoded in full and replaces the cache.
+///
+/// Every tuple is still built with [`Tuple::new`], which checks that the
+/// values conform to the heading exactly as the full decode does, so a corrupt
+/// or non-conforming record is rejected on both paths. The on-disk format is
+/// unchanged.
+#[derive(Debug, Default)]
+pub(crate) struct HeadingCache {
+    /// Encoded heading bytes and the heading they decode to.
+    cached: Option<(Vec<u8>, Arc<TupleType>)>,
+}
+
+impl HeadingCache {
+    /// Decodes one stored tuple record.
+    ///
+    /// # Errors
+    /// Returns [`HeapError::Serialization`] if the record is not a valid
+    /// encoding of a tuple whose values conform to its heading.
+    pub(crate) fn decode(&mut self, data: &[u8]) -> Result<Tuple, HeapError> {
+        let (heading, values_bytes) = match &self.cached {
+            Some((bytes, heading)) if data.starts_with(bytes) => {
+                (Arc::clone(heading), &data[bytes.len()..])
+            }
+            _ => {
+                let (heading, rest): (TupleType, &[u8]) = postcard::take_from_bytes(data)
+                    .map_err(|e| HeapError::Serialization(e.to_string()))?;
+                let heading = Arc::new(heading);
+                let heading_len = data.len() - rest.len();
+                self.cached = Some((data[..heading_len].to_vec(), Arc::clone(&heading)));
+                (heading, rest)
+            }
+        };
+        let values: BTreeMap<String, ScalarValue> = deserialize_bounded(values_bytes)?;
+        Tuple::new(heading, values).map_err(|e| HeapError::Serialization(e.to_string()))
+    }
 }
 
 /// Helper for consistent serialization matching `deserialize_bounded`.
@@ -493,9 +545,11 @@ impl<D: BlockDevice> HeapFile<D> {
         let (lower, _) = slots.size_hint();
         // pre-allocate to avoid repeated allocations
         let mut results = Vec::with_capacity(lower);
+        // Decode the page's heading once, not once per tuple.
+        let mut headings = HeadingCache::default();
         for slot in slots {
-            let tuple = self.extract_tuple_from_page(page, slot.offset, slot.length)?;
-            results.push(tuple);
+            let tuple_data = slot_bytes(page.data(), slot.offset, slot.length)?;
+            results.push(headings.decode(tuple_data)?);
         }
         Ok(results)
     }
@@ -512,9 +566,11 @@ impl<D: BlockDevice> HeapFile<D> {
         let (lower, _) = slots.size_hint();
         // pre-allocate to avoid repeated allocations
         let mut results = Vec::with_capacity(lower);
+        // Decode the page's heading once, not once per tuple.
+        let mut headings = HeadingCache::default();
         for slot in slots {
-            let tuple = self.extract_tuple_from_page(page, slot.offset, slot.length)?;
-            results.push(tuple);
+            let tuple_data = slot_bytes(page.data(), slot.offset, slot.length)?;
+            results.push(headings.decode(tuple_data)?);
         }
         Ok(results)
     }
@@ -1273,17 +1329,6 @@ impl<D: BlockDevice> HeapFile<D> {
         Ok(())
     }
 
-    /// Extracts a tuple from a page at the given offset and length.
-    fn extract_tuple_from_page(
-        &self,
-        page: &Page,
-        offset: u32,
-        length: u32,
-    ) -> Result<Tuple, HeapError> {
-        let tuple_data = slot_bytes(page.data(), offset, length)?;
-        deserialize_bounded(tuple_data)
-    }
-
     /// Extracts raw tuple data from a page at the given offset and length.
     #[cfg(test)]
     fn extract_raw_tuple_data(
@@ -1930,6 +1975,8 @@ impl<D: BlockDevice> HeapFile<D> {
     ) -> Result<(), HeapError> {
         // One page working buffer for the whole scan: no per-page allocation.
         let mut buffer = version_pool.acquire_buffer()?;
+        // Decode each distinct heading once per scan, not once per tuple.
+        let mut headings = HeadingCache::default();
         let mut page_id = 0;
 
         loop {
@@ -1975,7 +2022,7 @@ impl<D: BlockDevice> HeapFile<D> {
                 ) {
                     // Deserialize the tuple straight from the page image.
                     let tuple_data = slot_bytes(page.data(), slot_entry.offset, slot_entry.length)?;
-                    let tuple: Tuple = deserialize_bounded(tuple_data)?;
+                    let tuple = headings.decode(tuple_data)?;
                     let tuple_id = TupleId {
                         page_id,
                         slot: slot_index as u32,
