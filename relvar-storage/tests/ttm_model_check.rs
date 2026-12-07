@@ -432,8 +432,8 @@ impl Model for EngineModel {
     }
 
     fn actions(&self, state: &Self::State, actions: &mut Vec<Self::Action>) {
-        for t in 0..TXNS {
-            if state.model.txns[t].is_some() {
+        for (t, txn) in state.model.txns.iter().enumerate() {
+            if txn.is_some() {
                 for v in VALUES {
                     actions.push(Action::Insert(t, v));
                     actions.push(Action::Delete(t, v));
