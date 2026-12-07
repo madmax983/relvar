@@ -167,7 +167,7 @@ pub(crate) mod wal;
 pub(crate) mod mvcc;
 
 #[cfg(feature = "std")]
-pub use device::{FileBlockDevice, FileLogDevice};
+pub use device::FileBlockDevice;
 #[cfg(feature = "std")]
 pub use persistent_engine::PersistentEngine;
 

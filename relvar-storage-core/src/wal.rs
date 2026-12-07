@@ -14,14 +14,9 @@
 //!
 //! # WAL framing
 //!
-//! This module additionally defines the v0.7 WAL frame format. A v0.7 WAL
-//! file is laid out as:
-//!
-//! ```text
-//! [magic: 8 bytes][frame][frame]...
-//! ```
-//!
-//! where `magic` is [`WAL_MAGIC_V2`] (`b"RELVAR02"`), and each frame is:
+//! This module also defines the WAL frame format. A log is a stream of
+//! frames, stored in CRC-checked pages on a block device (see
+//! [`wal_page`](crate::wal_page)). Each frame is:
 //!
 //! ```text
 //! [lsn: u64 LE][payload_len: u64 LE][postcard payload][crc32: u32 LE]
@@ -31,11 +26,6 @@
 //! [`crate::crc::crc32`]) covers `lsn` + `payload_len` + payload, so a torn
 //! write — a partial frame at the tail — fails CRC verification instead of
 //! decoding silently.
-//!
-//! Pre-v0.7 WAL files have **no** file magic and no CRC; their frames are
-//! `[lsn: u64 LE][payload_len: u64 LE][postcard payload]`. Use
-//! [`decode_legacy_frames`] to read those. Both decoders operate on the byte
-//! stream *after* any file magic.
 //!
 //! # TTM Compliance
 //!
@@ -535,20 +525,6 @@ impl WalRecord {
 // WAL framing (new in v0.7)
 // ---------------------------------------------------------------------------
 
-/// File magic identifying a v0.7 WAL file with legacy (pre-CRC) framing.
-///
-/// Pre-v0.7 WAL files carry no file magic at all; this constant exists so a
-/// v0.7 writer can explicitly label a file that uses the legacy
-/// `[lsn][len][postcard]` frame layout (readable via
-/// [`decode_legacy_frames`]).
-pub const WAL_MAGIC_V1: &[u8; 8] = b"RELVAR01";
-
-/// File magic identifying a v0.7 WAL file with CRC-32 frame framing.
-///
-/// A v0.7 WAL file starts with these 8 bytes, followed by frames as produced
-/// by [`encode_frame`] and readable via [`decode_frames`].
-pub const WAL_MAGIC_V2: &[u8; 8] = b"RELVAR02";
-
 /// Errors that can occur during WAL frame encoding/decoding.
 ///
 /// Core-only: no `std::io::Error` variant — I/O failures belong to the
@@ -786,101 +762,6 @@ impl Iterator for FrameDecoder<'_> {
 /// ```
 pub fn decode_frames(data: &[u8]) -> FrameDecoder<'_> {
     FrameDecoder::new(data)
-}
-
-/// Iterator over legacy (pre-v0.7) WAL frames in a byte buffer.
-///
-/// Legacy frames are `[lsn: u64 LE][payload_len: u64 LE][postcard payload]`
-/// with no CRC and no file magic. A buffer shorter than the 16-byte header
-/// is treated as a clean end; a frame that extends past the buffer yields
-/// an error and stops the iterator (mirroring the old recovery behavior of
-/// treating a torn tail as the end of the valid log).
-pub struct LegacyFrameDecoder<'a> {
-    data: &'a [u8],
-    offset: usize,
-    failed: bool,
-}
-
-impl<'a> LegacyFrameDecoder<'a> {
-    /// Creates a decoder over `data` (the raw legacy WAL bytes).
-    fn new(data: &'a [u8]) -> Self {
-        Self {
-            data,
-            offset: 0,
-            failed: false,
-        }
-    }
-
-    /// Byte offset just past the last successfully decoded frame (the
-    /// valid prefix length); see [`FrameDecoder::offset`]. A short tail
-    /// that ends iteration cleanly is not part of the valid prefix.
-    pub fn offset(&self) -> usize {
-        self.offset
-    }
-}
-
-impl Iterator for LegacyFrameDecoder<'_> {
-    type Item = Result<(Lsn, WalRecord), WalError>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.failed {
-            return None;
-        }
-        let fail = |decoder: &mut Self, error: WalError| {
-            decoder.failed = true;
-            Some(Err(error))
-        };
-
-        let offset = self.offset;
-        // Need at least 16 bytes for LSN (8) + length (8); a short tail is a
-        // clean end (torn header bytes simply never landed).
-        if offset + 16 > self.data.len() {
-            return None;
-        }
-
-        let lsn_value = match read_u64_le(self.data, offset) {
-            Some(value) => value,
-            None => return fail(self, WalError::Truncated(offset)),
-        };
-        let payload_len_u64 = match read_u64_le(self.data, offset + 8) {
-            Some(value) => value,
-            None => return fail(self, WalError::Truncated(offset)),
-        };
-        if payload_len_u64 > MAX_RECORD_SIZE as u64 {
-            return fail(self, WalError::PayloadTooLarge(payload_len_u64));
-        }
-        let payload_len = match usize::try_from(payload_len_u64) {
-            Ok(len) => len,
-            Err(_) => return fail(self, WalError::PayloadTooLarge(payload_len_u64)),
-        };
-
-        let payload_end = match (offset + 16).checked_add(payload_len) {
-            Some(end) => end,
-            None => return fail(self, WalError::Truncated(offset)),
-        };
-        if payload_end > self.data.len() {
-            // Torn tail: the old recovery code surfaced this as corruption
-            // and stopped the scan at the last valid record.
-            return fail(self, WalError::Truncated(offset));
-        }
-
-        let record = match WalRecord::deserialize(&self.data[offset + 16..payload_end]) {
-            Ok(record) => record,
-            Err(error) => return fail(self, WalError::Record(error)),
-        };
-
-        self.offset = payload_end;
-        Some(Ok((Lsn::new(lsn_value), record)))
-    }
-}
-
-/// Decodes legacy (pre-v0.7) WAL frames from a byte buffer.
-///
-/// Legacy format: `[lsn: u64 LE][payload_len: u64 LE][postcard payload]`,
-/// no CRC, no file magic. This is the read path for WAL files written
-/// before v0.7.
-pub fn decode_legacy_frames(data: &[u8]) -> LegacyFrameDecoder<'_> {
-    LegacyFrameDecoder::new(data)
 }
 
 #[cfg(test)]
@@ -1433,84 +1314,5 @@ mod tests {
         };
         let result = encode_frame(Lsn::new(1), &record);
         assert!(matches!(result, Err(WalError::Record(_))));
-    }
-
-    #[test]
-    fn test_wal_magic_constants() {
-        assert_eq!(WAL_MAGIC_V1, b"RELVAR01");
-        assert_eq!(WAL_MAGIC_V2, b"RELVAR02");
-        assert_ne!(WAL_MAGIC_V1, WAL_MAGIC_V2);
-    }
-
-    // ---- legacy framing ----
-
-    /// Encodes one legacy frame by hand: [lsn:8 LE][len:8 LE][postcard].
-    fn encode_legacy_frame(lsn: Lsn, record: &WalRecord) -> Vec<u8> {
-        let payload = record.serialize().unwrap();
-        let mut frame = Vec::new();
-        frame.extend_from_slice(&lsn.value().to_le_bytes());
-        frame.extend_from_slice(&(payload.len() as u64).to_le_bytes());
-        frame.extend_from_slice(&payload);
-        frame
-    }
-
-    #[test]
-    fn test_legacy_frames_decode() {
-        let mut stream = Vec::new();
-        for (lsn, record) in sample_records() {
-            stream.extend_from_slice(&encode_legacy_frame(lsn, &record));
-        }
-
-        let decoded: Vec<(Lsn, WalRecord)> = decode_legacy_frames(&stream)
-            .collect::<Result<_, _>>()
-            .expect("legacy frames should decode");
-        assert_eq!(decoded, sample_records());
-    }
-
-    #[test]
-    fn test_legacy_empty_stream_decodes_cleanly() {
-        assert!(decode_legacy_frames(&[]).next().is_none());
-        // A short tail (< 16 bytes) is a clean end, not an error.
-        assert!(decode_legacy_frames(&[1, 2, 3]).next().is_none());
-    }
-
-    #[test]
-    fn test_legacy_truncated_record_is_error() {
-        let mut stream = encode_legacy_frame(
-            Lsn::new(1),
-            &WalRecord::Begin {
-                txn_id: TransactionId::new(1),
-            },
-        );
-        // Declare the right length but chop one payload byte: torn write.
-        stream.truncate(stream.len() - 1);
-
-        let results: Vec<_> = decode_legacy_frames(&stream).collect();
-        assert_eq!(results.len(), 1);
-        assert!(matches!(results[0], Err(WalError::Truncated(_))));
-    }
-
-    #[test]
-    fn test_legacy_matches_old_writer_byte_for_byte() {
-        // Reproduces exactly what relvar-storage's WalManager::log wrote:
-        // [lsn (8 bytes)][record_len (8 bytes)][record_data].
-        let record = WalRecord::Insert {
-            txn_id: TransactionId::new(4),
-            relation_name: String::from("departments"),
-            tuple_data: vec![7, 8, 9],
-        };
-        let payload = record.serialize().unwrap();
-
-        let mut old_format = Vec::new();
-        old_format.extend_from_slice(&42u64.to_le_bytes());
-        old_format.extend_from_slice(&(payload.len() as u64).to_le_bytes());
-        old_format.extend_from_slice(&payload);
-
-        let decoded: Vec<_> = decode_legacy_frames(&old_format)
-            .collect::<Result<_, _>>()
-            .unwrap();
-        assert_eq!(decoded.len(), 1);
-        assert_eq!(decoded[0].0, Lsn::new(42));
-        assert_eq!(decoded[0].1, record);
     }
 }

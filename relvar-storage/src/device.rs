@@ -16,7 +16,6 @@
 //! preserve the old `PageFile::write_page` contract.
 
 use relvar_storage_core::device::BlockDevice;
-use relvar_storage_core::log_device::LogDevice;
 use relvar_storage_core::page::{PAGE_SIZE, PageId};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -129,70 +128,6 @@ impl BlockDevice for FileBlockDevice {
             .metadata()
             .map(|metadata| metadata.len() / PAGE_SIZE as u64)
             .unwrap_or(0)
-    }
-}
-
-/// File-backed [`LogDevice`]: the host implementation of the WAL seam.
-///
-/// The log is the file's bytes, start to end, so WAL files written before
-/// the seam existed open unchanged. `append` writes at the end of the file,
-/// `truncate` shortens it with `set_len`, and `sync` is `fsync`.
-#[derive(Debug)]
-pub struct FileLogDevice {
-    file: File,
-}
-
-impl FileLogDevice {
-    /// Creates (or empties) the log file at `path`.
-    ///
-    /// # Errors
-    /// Returns the I/O error if the file cannot be created.
-    pub fn create<P: AsRef<Path>>(path: P) -> std::io::Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(path)?;
-        Ok(Self { file })
-    }
-
-    /// Opens the existing log file at `path`.
-    ///
-    /// # Errors
-    /// Returns the I/O error if the file cannot be opened.
-    pub fn open<P: AsRef<Path>>(path: P) -> std::io::Result<Self> {
-        let file = OpenOptions::new().read(true).write(true).open(path)?;
-        Ok(Self { file })
-    }
-}
-
-impl LogDevice for FileLogDevice {
-    type Error = std::io::Error;
-
-    fn len(&mut self) -> Result<u64, Self::Error> {
-        Ok(self.file.metadata()?.len())
-    }
-
-    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), Self::Error> {
-        self.file.seek(SeekFrom::Start(offset))?;
-        self.file.read_exact(buf)
-    }
-
-    fn append(&mut self, data: &[u8]) -> Result<(), Self::Error> {
-        self.file.seek(SeekFrom::End(0))?;
-        self.file.write_all(data)
-    }
-
-    fn truncate(&mut self, len: u64) -> Result<(), Self::Error> {
-        if len < self.len()? {
-            self.file.set_len(len)?;
-        }
-        Ok(())
-    }
-
-    fn sync(&mut self) -> Result<(), Self::Error> {
-        self.file.sync_all()
     }
 }
 
@@ -427,41 +362,5 @@ mod tests {
         let mut out = [0u8; PAGE_SIZE];
         device.read_page(2, &mut out).unwrap();
         assert_eq!(out, raw);
-    }
-
-    #[test]
-    fn test_file_log_device_append_read_truncate_reopen() {
-        let temp_file = NamedTempFile::new().unwrap();
-        let path = temp_file.path().to_path_buf();
-        {
-            let mut log = FileLogDevice::create(&path).unwrap();
-            assert!(log.is_empty().unwrap());
-            log.append(b"RELVAR02").unwrap();
-            log.append(b"frames").unwrap();
-            log.sync().unwrap();
-            let mut buf = [0u8; 4];
-            log.read_at(8, &mut buf).unwrap();
-            assert_eq!(&buf, b"fram");
-            log.truncate(100).unwrap();
-            assert_eq!(log.len().unwrap(), 14);
-            log.truncate(10).unwrap();
-            log.append(b"X").unwrap();
-            log.sync().unwrap();
-        }
-        let mut log = FileLogDevice::open(&path).unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), b"RELVAR02frX");
-        let mut buf = [0u8; 2];
-        assert!(
-            log.read_at(10, &mut buf).is_err(),
-            "read past end must fail"
-        );
-    }
-
-    #[test]
-    fn test_file_log_device_create_empties_existing_file() {
-        let temp_file = NamedTempFile::new().unwrap();
-        std::fs::write(temp_file.path(), b"old contents").unwrap();
-        let mut log = FileLogDevice::create(temp_file.path()).unwrap();
-        assert_eq!(log.len().unwrap(), 0);
     }
 }

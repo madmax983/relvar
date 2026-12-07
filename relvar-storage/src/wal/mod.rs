@@ -57,9 +57,6 @@ pub(crate) use recovery::{AnalysisResult, UncommittedInsert, recover};
 // import path. The local `WalError` stays: it adds the host `Io` variant the
 // core's error type deliberately omits.
 pub(crate) use relvar_storage_core::wal::{
-    Lsn, MAX_RECORD_SIZE, TransactionId, TransactionIdGenerator, WAL_MAGIC_V1, WAL_MAGIC_V2,
-    WalRecord, WalRecordError, decode_frames, decode_legacy_frames, encode_frame,
+    Lsn, MAX_RECORD_SIZE, TransactionId, TransactionIdGenerator, WalRecord, WalRecordError,
+    decode_frames, encode_frame,
 };
-
-#[cfg(test)]
-mod log_device_tests;

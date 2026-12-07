@@ -22,8 +22,8 @@
 //! │  slotted │ slotted-page layouts (v1 legacy + v2 MVCC    │
 //! │          │ length-prefixed), exact current framing      │
 //! │  wal     │ LSN / TransactionId types, WalRecord enum    │
-//! │          │ (postcard repr frozen), v2 CRC-32 frames and │
-//! │          │ legacy frame decoding                       │
+//! │          │ (postcard repr frozen), CRC-32 frames        │
+//! │ wal_page │ the WAL's CRC-checked pages on a BlockDevice │
 //! │  crc     │ IEEE CRC-32 (pure core, const table)         │
 //! │  device  │ BlockDevice trait + MemBlockDevice: the     │
 //! │          │ single seam between formats and hardware    │
@@ -75,4 +75,4 @@ pub mod slotted;
 
 pub mod device;
 
-pub mod log_device;
+pub mod wal_page;

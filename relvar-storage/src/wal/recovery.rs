@@ -34,7 +34,7 @@ use super::{Lsn, TransactionId};
 use crate::collections::{HashMap, HashSet};
 use alloc::string::String;
 use alloc::vec::Vec;
-use relvar_storage_core::log_device::LogDevice;
+use relvar_storage_core::device::BlockDevice;
 
 /// Result of the analysis pass.
 #[derive(Debug)]
@@ -57,9 +57,9 @@ pub struct AnalysisResult {
 /// # Errors
 ///
 /// Returns `WalError` if WAL cannot be read or is corrupted.
-pub fn analyze<L: LogDevice>(wal: &mut WalManager<L>) -> Result<AnalysisResult, WalError>
+pub fn analyze<D: BlockDevice>(wal: &mut WalManager<D>) -> Result<AnalysisResult, WalError>
 where
-    WalError: From<L::Error>,
+    WalError: From<D::Error>,
 {
     // Scan all records from WAL
     let records = wal.scan()?;
@@ -133,9 +133,9 @@ pub struct RecoveryResult {
 /// # Errors
 ///
 /// Returns `WalError` if analysis fails.
-pub fn recover<L: LogDevice>(wal: &mut WalManager<L>) -> Result<RecoveryResult, WalError>
+pub fn recover<D: BlockDevice>(wal: &mut WalManager<D>) -> Result<RecoveryResult, WalError>
 where
-    WalError: From<L::Error>,
+    WalError: From<D::Error>,
 {
     // Analysis pass
     let analysis = analyze(wal)?;

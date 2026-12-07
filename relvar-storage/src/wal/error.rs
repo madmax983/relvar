@@ -11,11 +11,11 @@ pub enum WalError {
     #[error("WAL I/O error: {0}")]
     Io(#[from] std::io::Error),
 
-    /// Error from a non-file log device.
+    /// Error from a non-file block device.
     #[error("WAL device error: {0}")]
     Device(String),
 
-    /// The log is larger than the manager will read into memory.
+    /// The log is larger than [`MAX_WAL_SIZE`](super::manager::MAX_WAL_SIZE).
     #[error("WAL file too large: {0} bytes (max {1})")]
     TooLarge(u64, u64),
 
@@ -40,8 +40,9 @@ pub enum WalError {
     Other(String),
 }
 
-impl From<relvar_storage_core::log_device::MemLogError> for WalError {
-    fn from(error: relvar_storage_core::log_device::MemLogError) -> Self {
-        Self::Device(alloc::format!("{error:?}"))
+/// Devices that cannot fail (such as `MemBlockDevice`).
+impl From<core::convert::Infallible> for WalError {
+    fn from(never: core::convert::Infallible) -> Self {
+        match never {}
     }
 }
