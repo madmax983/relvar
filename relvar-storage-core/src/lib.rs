@@ -74,3 +74,5 @@ pub mod wal;
 pub mod slotted;
 
 pub mod device;
+
+pub mod log_device;

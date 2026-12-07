@@ -31,9 +31,10 @@ use super::WalRecord;
 use super::error::WalError;
 use super::manager::WalManager;
 use super::{Lsn, TransactionId};
-use std::collections::{HashMap, HashSet};
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use crate::collections::{HashMap, HashSet};
+use alloc::string::String;
+use alloc::vec::Vec;
+use relvar_storage_core::log_device::LogDevice;
 
 /// Result of the analysis pass.
 #[derive(Debug)]
@@ -56,7 +57,10 @@ pub struct AnalysisResult {
 /// # Errors
 ///
 /// Returns `WalError` if WAL cannot be read or is corrupted.
-pub fn analyze(wal: &mut WalManager) -> Result<AnalysisResult, WalError> {
+pub fn analyze<L: LogDevice>(wal: &mut WalManager<L>) -> Result<AnalysisResult, WalError>
+where
+    WalError: From<L::Error>,
+{
     // Scan all records from WAL
     let records = wal.scan()?;
 
@@ -129,7 +133,10 @@ pub struct RecoveryResult {
 /// # Errors
 ///
 /// Returns `WalError` if analysis fails.
-pub fn recover(wal: &mut WalManager) -> Result<RecoveryResult, WalError> {
+pub fn recover<L: LogDevice>(wal: &mut WalManager<L>) -> Result<RecoveryResult, WalError>
+where
+    WalError: From<L::Error>,
+{
     // Analysis pass
     let analysis = analyze(wal)?;
 

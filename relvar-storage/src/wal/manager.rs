@@ -18,10 +18,25 @@ use super::error::WalError;
 use super::{
     Lsn, WAL_MAGIC_V1, WAL_MAGIC_V2, WalRecord, decode_frames, decode_legacy_frames, encode_frame,
 };
+#[cfg(feature = "std")]
+use crate::device::FileLogDevice;
+use alloc::boxed::Box;
+use alloc::string::ToString;
+use alloc::vec;
+use alloc::vec::Vec;
+use relvar_storage_core::log_device::LogDevice;
 use relvar_storage_core::wal::WalError as CoreWalError;
-use std::fs::{File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+#[cfg(feature = "std")]
 use std::path::Path;
+
+/// The log device a [`WalManager`] uses when none is named: the WAL file
+/// with `std`, RAM without it.
+#[cfg(feature = "std")]
+pub type DefaultLogDevice = FileLogDevice;
+/// The log device a [`WalManager`] uses when none is named: the WAL file
+/// with `std`, RAM without it.
+#[cfg(not(feature = "std"))]
+pub type DefaultLogDevice = relvar_storage_core::log_device::MemLogDevice;
 
 /// Default WAL buffer size (1MB).
 ///
@@ -77,9 +92,10 @@ fn map_frame_error(lsn: Lsn, error: CoreWalError) -> WalError {
 /// // Flush ensures durability
 /// wal.flush().unwrap();
 /// ```ignore
-pub struct WalManager {
-    /// The log file.
-    log_file: File,
+pub struct WalManager<L: LogDevice = DefaultLogDevice> {
+    /// The append-only log the frames are written to (the WAL file on a
+    /// host, a log partition on flash).
+    log: L,
 
     /// On-disk format of this file (V1 legacy or V2 CRC-framed).
     format: WalFormat,
@@ -120,28 +136,26 @@ pub struct WalManager {
     fail_log_in: Option<u32>,
 }
 
-impl WalManager {
-    /// Creates a new WAL file and initializes the manager.
+impl<L: LogDevice> WalManager<L>
+where
+    WalError: From<L::Error>,
+{
+    /// Starts a new, empty log on `log` (discarding anything already on
+    /// it) and initializes the manager.
     ///
-    /// New files always use the V2 format (magic `RELVAR02`, CRC-framed).
+    /// New logs always use the V2 format (magic `RELVAR02`, CRC-framed).
     ///
     /// # Errors
     ///
-    /// Returns `WalError::Io` if file creation or header write fails.
-    pub fn create<P: AsRef<Path>>(path: P) -> Result<Self, WalError> {
-        let mut log_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(path)?;
-
+    /// Returns the device's error if the header cannot be written durably.
+    pub fn create_on(mut log: L) -> Result<Self, WalError> {
+        log.truncate(0)?;
         // Write magic header
-        log_file.write_all(WAL_MAGIC_V2)?;
-        log_file.sync_all()?;
+        log.append(WAL_MAGIC_V2)?;
+        log.sync()?;
 
         Ok(Self {
-            log_file,
+            log,
             format: WalFormat::V2,
             current_lsn: Lsn::new(1),
             buffer: Vec::with_capacity(DEFAULT_BUFFER_SIZE),
@@ -179,16 +193,15 @@ impl WalManager {
     ///
     /// # Errors
     ///
-    /// Returns `WalError::Io` if file open fails.
+    /// Returns the device's error if the log cannot be read or truncated.
     /// Returns `WalError::Corrupted` if the header is invalid or a corrupt
     /// frame is followed by valid frames.
-    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, WalError> {
-        let mut log_file = OpenOptions::new().read(true).write(true).open(path)?;
-
+    pub fn open_on(mut log: L) -> Result<Self, WalError> {
         // Verify magic header and detect format
-        let mut magic = Vec::with_capacity(8);
-        use std::io::Read;
-        (&mut log_file).take(8).read_to_end(&mut magic)?;
+        let log_len = log.len()?;
+        let magic_len = usize::try_from(log_len.min(WAL_MAGIC_V2.len() as u64)).unwrap_or(0);
+        let mut magic = vec![0u8; magic_len];
+        log.read_at(0, &mut magic)?;
 
         let format = if magic.as_slice() == WAL_MAGIC_V1 {
             WalFormat::V1
@@ -197,10 +210,9 @@ impl WalManager {
         } else if magic.len() < WAL_MAGIC_V2.len() && WAL_MAGIC_V2.starts_with(&magic) {
             // Torn magic: `create` crashed before its header was durable,
             // so no record was ever written. Re-initialize as empty V2.
-            log_file.set_len(0)?;
-            log_file.seek(SeekFrom::Start(0))?;
-            log_file.write_all(WAL_MAGIC_V2)?;
-            log_file.sync_all()?;
+            log.truncate(0)?;
+            log.append(WAL_MAGIC_V2)?;
+            log.sync()?;
             WalFormat::V2
         } else {
             return Err(WalError::Corrupted(
@@ -212,10 +224,10 @@ impl WalManager {
         // Scan WAL to find the actual last LSN (records are variable
         // length, so the file length alone says nothing), truncating a
         // torn final frame.
-        let (current_lsn, flush_lsn) = Self::scan_for_last_lsn(&mut log_file, format)?;
+        let (current_lsn, flush_lsn) = Self::scan_for_last_lsn(&mut log, format)?;
 
         Ok(Self {
-            log_file,
+            log,
             format,
             current_lsn,
             buffer: Vec::with_capacity(DEFAULT_BUFFER_SIZE),
@@ -250,18 +262,14 @@ impl WalManager {
         #[cfg(test)]
         if self.fail_next_log {
             self.fail_next_log = false;
-            return Err(WalError::Io(std::io::Error::other(
-                "injected WAL log failure",
-            )));
+            return Err(WalError::Device("injected WAL log failure".to_string()));
         }
         // Test-only failure injection (see `fail_log_in`).
         #[cfg(test)]
         if let Some(n) = self.fail_log_in {
             if n == 0 {
                 self.fail_log_in = None;
-                return Err(WalError::Io(std::io::Error::other(
-                    "injected WAL log failure",
-                )));
+                return Err(WalError::Device("injected WAL log failure".to_string()));
             }
             self.fail_log_in = Some(n - 1);
         }
@@ -313,9 +321,7 @@ impl WalManager {
         #[cfg(test)]
         if self.fail_next_flush {
             self.fail_next_flush = false;
-            return Err(WalError::Io(std::io::Error::other(
-                "injected WAL flush failure",
-            )));
+            return Err(WalError::Device("injected WAL flush failure".to_string()));
         }
         // Test-only failure injection (see `fail_flush_in`): count down to
         // the targeted flush. Note `log`'s auto-flush on buffer overflow
@@ -324,9 +330,7 @@ impl WalManager {
         if let Some(n) = self.fail_flush_in {
             if n == 0 {
                 self.fail_flush_in = None;
-                return Err(WalError::Io(std::io::Error::other(
-                    "injected WAL flush failure",
-                )));
+                return Err(WalError::Device("injected WAL flush failure".to_string()));
             }
             self.fail_flush_in = Some(n - 1);
         }
@@ -335,11 +339,11 @@ impl WalManager {
             return Ok(());
         }
 
-        // Write buffer to file
-        self.log_file.write_all(&self.buffer)?;
+        // Append the buffered frames to the log
+        self.log.append(&self.buffer)?;
 
-        // Ensure data is on disk (durability)
-        self.log_file.sync_all()?;
+        // Ensure they are durable
+        self.log.sync()?;
 
         // Update flush LSN to last logged record
         self.flush_lsn = Lsn::new(self.current_lsn.value() - 1);
@@ -348,6 +352,15 @@ impl WalManager {
         self.buffer.clear();
 
         Ok(())
+    }
+
+    /// Gives back the log device, dropping records still in the buffer.
+    ///
+    /// Unflushed records were never durable, so this is what a crash leaves
+    /// behind: reopen the device with [`open_on`](Self::open_on) to recover.
+    /// Call [`flush`](Self::flush) first to keep them.
+    pub fn into_log_device(self) -> L {
+        self.log
     }
 
     /// Retrieves the current LSN, representing the next sequential identifier to be assigned.
@@ -458,37 +471,9 @@ impl WalManager {
     /// Flushes buffered records first and seeks back to the end afterwards,
     /// so the file stays positioned for future appends.
     fn read_record_bytes(&mut self) -> Result<Vec<u8>, WalError> {
-        use std::io::Read;
-
         // Flush any buffered records first
         self.flush()?;
-
-        // Enforce maximum file size to prevent unbounded memory allocation
-        let file_len = self.log_file.metadata()?.len();
-        if file_len > MAX_WAL_SIZE {
-            return Err(WalError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "WAL file too large: {} bytes (max {})",
-                    file_len, MAX_WAL_SIZE
-                ),
-            )));
-        }
-
-        // Seek to start of records (after magic header; both magics are 8 bytes)
-        self.log_file.seek(SeekFrom::Start(8))?;
-
-        let mut buffer = Vec::new();
-
-        // Read entire file into buffer, capped at 2GB to prevent unbounded allocation DoS
-        (&mut self.log_file)
-            .take(MAX_WAL_SIZE)
-            .read_to_end(&mut buffer)?;
-
-        // Seek back to end for future writes
-        self.log_file.seek(SeekFrom::End(0))?;
-
-        Ok(buffer)
+        read_records(&mut self.log)
     }
 
     /// Scans the WAL file to find the last LSN.
@@ -500,28 +485,8 @@ impl WalManager {
     /// file is truncated back to the last valid frame and synced, so later
     /// appends follow valid data. A bad frame followed by a valid one is
     /// mid-log corruption and fails with `WalError::Corrupted`.
-    fn scan_for_last_lsn(log_file: &mut File, format: WalFormat) -> Result<(Lsn, Lsn), WalError> {
-        use std::io::Read;
-
-        // Seek to start of records (after magic header; both magics are 8 bytes)
-        log_file.seek(SeekFrom::Start(8))?;
-
-        // Enforce maximum file size to prevent unbounded memory allocation
-        let file_len = log_file.metadata()?.len();
-        if file_len > MAX_WAL_SIZE {
-            return Err(WalError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "WAL file too large: {} bytes (max {})",
-                    file_len, MAX_WAL_SIZE
-                ),
-            )));
-        }
-
-        let mut buffer = Vec::new();
-        (&mut *log_file)
-            .take(MAX_WAL_SIZE)
-            .read_to_end(&mut buffer)?;
+    fn scan_for_last_lsn(log: &mut L, format: WalFormat) -> Result<(Lsn, Lsn), WalError> {
+        let buffer = read_records(log)?;
 
         let prefix = valid_prefix(&buffer, format);
         if prefix.len < buffer.len() {
@@ -533,10 +498,9 @@ impl WalManager {
                 return Err(WalError::Corrupted(prefix.last_lsn, error.to_string()));
             }
             // Torn final frame: cut it off so appends follow valid data.
-            log_file.set_len(8 + prefix.len as u64)?;
-            log_file.sync_all()?;
+            log.truncate(8 + prefix.len as u64)?;
+            log.sync()?;
         }
-        log_file.seek(SeekFrom::End(0))?;
 
         // Next LSN is last_lsn + 1
         let next_lsn = prefix.last_lsn.next();
@@ -549,6 +513,53 @@ impl WalManager {
 }
 
 /// The valid prefix of a WAL record stream (the bytes after the magic).
+#[cfg(feature = "std")]
+impl WalManager<FileLogDevice> {
+    /// Creates a new WAL file at `path` (replacing any file there) and
+    /// initializes the manager.
+    ///
+    /// New files always use the V2 format (magic `RELVAR02`, CRC-framed).
+    ///
+    /// # Errors
+    ///
+    /// Returns `WalError::Io` if file creation or header write fails.
+    pub fn create<P: AsRef<Path>>(path: P) -> Result<Self, WalError> {
+        Self::create_on(FileLogDevice::create(path)?)
+    }
+
+    /// Opens the existing WAL file at `path`, detects its format, and
+    /// cuts off a torn final frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns `WalError::Io` if file open fails.
+    /// Returns `WalError::Corrupted` if the header is invalid or a corrupt
+    /// frame is followed by valid ones.
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, WalError> {
+        Self::open_on(FileLogDevice::open(path)?)
+    }
+}
+
+/// Reads every byte after the 8-byte magic header.
+///
+/// Refuses logs over [`MAX_WAL_SIZE`] so a damaged length cannot make
+/// recovery allocate without bound.
+fn read_records<L: LogDevice>(log: &mut L) -> Result<Vec<u8>, WalError>
+where
+    WalError: From<L::Error>,
+{
+    let log_len = log.len()?;
+    if log_len > MAX_WAL_SIZE {
+        return Err(WalError::TooLarge(log_len, MAX_WAL_SIZE));
+    }
+    // Both magics are 8 bytes; `open_on` has already checked the header.
+    let records_len = usize::try_from(log_len.saturating_sub(8))
+        .map_err(|_| WalError::TooLarge(log_len, MAX_WAL_SIZE))?;
+    let mut buffer = vec![0u8; records_len];
+    log.read_at(8, &mut buffer)?;
+    Ok(buffer)
+}
+
 struct ValidPrefix {
     /// Length in bytes of the decodable prefix.
     len: usize,

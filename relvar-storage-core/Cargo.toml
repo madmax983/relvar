@@ -25,3 +25,6 @@ postcard = { version = "1.0", default-features = false, features = ["alloc"] }
 # (std-backed dependency features).
 default = []
 std = ["serde/std", "thiserror/std", "postcard/use-std"]
+
+[dev-dependencies]
+proptest.workspace = true
