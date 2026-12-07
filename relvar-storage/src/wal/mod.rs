@@ -45,12 +45,18 @@
 #![allow(dead_code)]
 #![allow(unused_imports)]
 
+#[cfg(feature = "std")]
 pub(crate) mod error;
+#[cfg(feature = "std")]
 pub(crate) mod manager;
+#[cfg(feature = "std")]
 pub(crate) mod recovery;
 
+#[cfg(feature = "std")]
 pub(crate) use error::WalError;
+#[cfg(feature = "std")]
 pub(crate) use manager::{DEFAULT_BUFFER_SIZE, WalManager};
+#[cfg(feature = "std")]
 pub(crate) use recovery::{AnalysisResult, UncommittedInsert, recover};
 // WAL primitives (LSN, transaction IDs, records, framing) moved to the
 // no_std storage core; re-exported here so the storage layer keeps a single

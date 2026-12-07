@@ -50,7 +50,9 @@
 //! history records.
 
 use crate::wal::{Lsn, TransactionId};
-use std::collections::VecDeque;
+use alloc::boxed::Box;
+use alloc::collections::VecDeque;
+use alloc::vec::Vec;
 use thiserror::Error;
 
 /// Default bound on concurrently live transactions for the host engine.

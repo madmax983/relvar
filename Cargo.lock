@@ -698,6 +698,7 @@ version = "0.1.0"
 dependencies = [
  "criterion",
  "foldhash 0.2.0",
+ "hashbrown 0.15.5",
  "postcard",
  "proptest",
  "relvar-core",

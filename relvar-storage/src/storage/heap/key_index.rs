@@ -49,16 +49,17 @@
 //! retries the build.
 
 use super::HeapFile;
+use crate::collections::HashMap;
 use crate::mvcc::{VersionMetadata, VersionPool};
 use crate::storage::heap::HeapError;
+use alloc::vec::Vec;
+use core::hash::{BuildHasher, BuildHasherDefault, Hasher};
 use foldhash::fast::RandomState;
 use relvar_core::values::Tuple;
 use relvar_storage_core::device::BlockDevice;
 use relvar_storage_core::slotted::{
     TupleId, decode_versioned_page_into, is_versioned_page, slot_bytes,
 };
-use std::collections::HashMap;
-use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
 
 /// Maximum number of versions the implicit-key index of one relation
 /// holds before lookups fall back to heap scans (see the module docs).

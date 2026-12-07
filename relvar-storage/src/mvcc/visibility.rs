@@ -8,9 +8,9 @@
 //! Visibility is an internal storage-layer mechanism (Physical Data
 //! Independence). The logical layer never sees versions or snapshots.
 
+use crate::collections::HashSet;
 use crate::mvcc::{TransactionSnapshot, TxnPool};
 use crate::wal::TransactionId;
-use std::collections::HashSet;
 
 /// Metadata header stored with every tuple version on disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

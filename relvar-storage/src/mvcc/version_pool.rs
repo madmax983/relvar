@@ -123,11 +123,12 @@
 
 use super::pool::{DEFAULT_TXN_POOL_CAPACITY, MvccError};
 use crate::wal::TransactionId;
+use alloc::vec::Vec;
+use core::ops::{Deref, DerefMut};
 use relvar_storage_core::slotted::{
     MAX_SLOT_DIR_ENTRIES, SLOT_DIR_SCRATCH_SIZE, USABLE_PAGE_SIZE_V2, VERSIONED_PAGE_MAGIC,
     VersionedSlottedPage,
 };
-use std::ops::{Deref, DerefMut};
 
 /// Default bound on simultaneously uncommitted tuple versions.
 ///
