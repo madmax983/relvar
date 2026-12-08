@@ -5,9 +5,12 @@
 //! records are batched into one flush and one device sync.
 //!
 //! The log lives in its own [`BlockDevice`] (see ADR 0002). Page 0 is a
-//! header holding the log's epoch; pages 1.. hold the CRC-framed records
-//! (`[lsn u64][len u64][postcard payload][crc32]`) as a byte stream. Each
-//! page has its own CRC, and the last page of every flush is marked, so a
+//! header holding the log's epoch. The CRC-framed records
+//! (`[lsn u64][len u64][postcard payload][crc32]`) form a byte stream cut
+//! into pages: full pages are written once to their home page, and the
+//! partly filled last page alternates between two tail slots, so a small
+//! flush rewrites one page and never overwrites a durable one. Each page
+//! has its own CRC and names its flush and that flush's page count, so a
 //! crash mid-flush is detected and discarded on open
 //! ([`relvar_storage_core::wal_page`] has the layout).
 
@@ -20,8 +23,8 @@ use relvar_storage_core::device::BlockDevice;
 use relvar_storage_core::page::{PAGE_SIZE, PageId};
 use relvar_storage_core::wal::WalError as CoreWalError;
 use relvar_storage_core::wal_page::{
-    DATA_PAGE_CAPACITY, WAL_PAGE_MAGIC, WalPageError, decode_data_page, decode_header,
-    encode_data_page, encode_header,
+    DATA_PAGE_CAPACITY, FIRST_HOME_PAGE, PageMeta, TAIL_SLOTS, WAL_PAGE_MAGIC, WalPageError,
+    decode_data_page, decode_header, encode_data_page, encode_header, home_page,
 };
 #[cfg(feature = "std")]
 use std::path::Path;
@@ -72,8 +75,20 @@ pub struct WalManager<D: BlockDevice = DefaultBlockDevice> {
     /// older log on the same device never read as part of this one.
     epoch: u64,
 
-    /// The next data page a flush writes (page 0 is the header).
-    next_page: PageId,
+    /// Stream pages that are full and written to their home pages; the
+    /// tail is stream page `full_pages`.
+    full_pages: u64,
+
+    /// Bytes of the tail: the partly filled last stream page (always
+    /// shorter than a page's capacity).
+    tail: Vec<u8>,
+
+    /// Which of [`TAIL_SLOTS`] holds the durable copy of the tail, if the
+    /// tail is not empty. The next flush writes the other slot.
+    tail_slot: Option<usize>,
+
+    /// Sequence number of the next flush attempt.
+    next_seq: u64,
 
     /// Current LSN (next to be assigned).
     current_lsn: Lsn,
@@ -111,12 +126,19 @@ pub struct WalManager<D: BlockDevice = DefaultBlockDevice> {
     fail_log_in: Option<u32>,
 }
 
-/// What [`WalManager::open_on`] found on the device.
+/// The durable state [`WalManager::open_on`] found on the device.
+#[derive(Default)]
 struct Scanned {
-    /// Frame bytes of every completed flush, in order.
+    /// Frame bytes of the log, in order (home pages, then the tail).
     stream: Vec<u8>,
-    /// First page after the last completed flush.
-    next_page: PageId,
+    /// Stream pages at home.
+    full_pages: u64,
+    /// Bytes of the tail (also the end of `stream`).
+    tail: Vec<u8>,
+    /// The tail slot holding the tail.
+    tail_slot: Option<usize>,
+    /// The highest flush sequence number on the device.
+    max_seq: u64,
 }
 
 impl<D: BlockDevice> WalManager<D>
@@ -136,16 +158,22 @@ where
         let epoch = highest_epoch_on(&mut device)?.wrapping_add(1).max(1);
         device.write_page(0, &encode_header(epoch))?;
         device.flush()?;
-        Ok(Self::with_state(device, epoch, 1, Lsn::new(0)))
+        Ok(Self::with_state(
+            device,
+            epoch,
+            Scanned::default(),
+            Lsn::new(0),
+        ))
     }
 
     /// Opens the log on `device`, recovering from a crash mid-flush.
     ///
-    /// Pages after the last completed flush were never acknowledged as
-    /// durable (their sync never returned), so they are discarded: zeroed
-    /// on the device, and the next flush is written over them. A damaged
-    /// page *followed by a later completed flush* is corruption in the
-    /// middle of the log and is rejected; nothing is changed then. A device
+    /// The log is the state the last *complete* flush left: every page that
+    /// flush wrote is valid. Pages of a later, unfinished flush were never
+    /// acknowledged as durable (their sync never returned), so they are
+    /// discarded: zeroed on the device. A damaged page *before* the end of
+    /// the last complete flush is corruption in the middle of the log and is
+    /// rejected; nothing is changed then. A device
     /// with no valid header and no data pages (a crash during
     /// [`create_on`](Self::create_on)) holds no records and is
     /// re-initialized.
@@ -191,7 +219,6 @@ where
         };
 
         let scanned = scan_pages(&mut device, epoch)?;
-        discard_from(&mut device, scanned.next_page)?;
 
         // Frames never straddle a flush boundary, so a frame that does not
         // decode inside completed flushes is corruption, not a torn write.
@@ -201,14 +228,17 @@ where
             last_lsn = lsn;
         }
 
-        Ok(Self::with_state(device, epoch, scanned.next_page, last_lsn))
+        Ok(Self::with_state(device, epoch, scanned, last_lsn))
     }
 
-    fn with_state(device: D, epoch: u64, next_page: PageId, last_lsn: Lsn) -> Self {
+    fn with_state(device: D, epoch: u64, scanned: Scanned, last_lsn: Lsn) -> Self {
         Self {
             device,
             epoch,
-            next_page,
+            full_pages: scanned.full_pages,
+            tail: scanned.tail,
+            tail_slot: scanned.tail_slot,
+            next_seq: scanned.max_seq.saturating_add(1),
             current_lsn: last_lsn.next(),
             buffer: Vec::with_capacity(DEFAULT_BUFFER_SIZE),
             buffer_capacity: DEFAULT_BUFFER_SIZE,
@@ -275,16 +305,19 @@ where
 
     /// Flushes the buffer to the device and syncs it.
     ///
-    /// The buffered frames are written to fresh pages, the last one marked as
-    /// the end of this flush, and the device is synced. Only then are the
-    /// records durable and the buffer cleared. A page already holding
+    /// The buffered frames extend the log's byte stream. Stream pages that
+    /// become full are written to their home pages, which have never held
+    /// durable data, and what is left (the new tail) goes to the tail slot
+    /// that does not hold the current tail. Then the device is synced. Only
+    /// then are the records durable and the buffer cleared. A page holding
     /// durable records is never rewritten, so a torn write can only damage
-    /// the flush in progress.
+    /// the flush in progress. A small flush rewrites just the tail: one
+    /// page, and the log does not grow.
     ///
     /// # Errors
     ///
     /// Returns the device's error if a write or the sync fails. The buffer is
-    /// kept, so a later flush retries the same records over the same pages.
+    /// kept, so a later flush retries the same records.
     pub fn flush(&mut self) -> Result<(), WalError> {
         // Test-only failure injection (see `fail_next_flush`).
         #[cfg(test)]
@@ -308,27 +341,54 @@ where
             return Ok(());
         }
 
-        let pages = self.buffer.len().div_ceil(DATA_PAGE_CAPACITY) as u64;
-        let end_bytes = (self.next_page + pages).saturating_mul(PAGE_SIZE as u64);
+        let mut stream = Vec::with_capacity(self.tail.len() + self.buffer.len());
+        stream.extend_from_slice(&self.tail);
+        stream.extend_from_slice(&self.buffer);
+        let full = (stream.len() / DATA_PAGE_CAPACITY) as u64;
+        let new_tail_len = stream.len() % DATA_PAGE_CAPACITY;
+        // Pages on the device once this flush lands: the header, the slots
+        // and every home page.
+        let end_bytes =
+            home_page(self.full_pages.saturating_add(full)).saturating_mul(PAGE_SIZE as u64);
         if end_bytes > MAX_WAL_SIZE {
             return Err(WalError::TooLarge(end_bytes, MAX_WAL_SIZE));
         }
+        let pages = stream.len().div_ceil(DATA_PAGE_CAPACITY);
+        let count =
+            u32::try_from(pages).map_err(|_| WalError::TooLarge(end_bytes, MAX_WAL_SIZE))?;
 
-        let mut page_id = self.next_page;
-        let mut chunks = self.buffer.chunks(DATA_PAGE_CAPACITY).peekable();
-        while let Some(chunk) = chunks.next() {
-            let starts_flush = page_id == self.next_page;
-            let ends_flush = chunks.peek().is_none();
-            let page = encode_data_page(self.epoch, page_id, chunk, starts_flush, ends_flush)
+        // Every attempt gets its own number, so pages a failed attempt left
+        // behind never count toward a later one.
+        let seq = self.next_seq;
+        self.next_seq = seq.saturating_add(1);
+        let slot = self.tail_slot.map_or(0, |current| 1 - current);
+
+        for (index, chunk) in (self.full_pages..).zip(stream.chunks(DATA_PAGE_CAPACITY)) {
+            let tail = chunk.len() < DATA_PAGE_CAPACITY;
+            let meta = PageMeta {
+                epoch: self.epoch,
+                index,
+                seq,
+                count,
+                tail,
+            };
+            let page = encode_data_page(&meta, chunk)
                 .map_err(|e| WalError::Corrupted(self.current_lsn, e.to_string()))?;
-            self.device.write_page(page_id, &page)?;
-            page_id += 1;
+            let target = if tail {
+                TAIL_SLOTS[slot]
+            } else {
+                home_page(index)
+            };
+            self.device.write_page(target, &page)?;
         }
 
         // Ensure the pages are durable before acknowledging the records.
         self.device.flush()?;
 
-        self.next_page = page_id;
+        self.full_pages += full;
+        stream.drain(..stream.len() - new_tail_len);
+        self.tail = stream;
+        self.tail_slot = (new_tail_len > 0).then_some(slot);
         // Update flush LSN to last logged record
         self.flush_lsn = Lsn::new(self.current_lsn.value() - 1);
         self.buffer.clear();
@@ -411,9 +471,12 @@ where
 
         let mut stream = Vec::new();
         let mut page = [0u8; PAGE_SIZE];
-        for page_id in 1..self.next_page {
+        let reads = (0..self.full_pages)
+            .map(home_page)
+            .chain(self.tail_slot.map(|slot| TAIL_SLOTS[slot]));
+        for page_id in reads {
             self.device.read_page(page_id, &mut page)?;
-            let data = decode_data_page(&page, self.epoch, page_id).map_err(|e| {
+            let data = decode_data_page(&page, self.epoch).map_err(|e| {
                 WalError::Corrupted(self.flush_lsn, alloc::format!("page {page_id}: {e}"))
             })?;
             stream.extend_from_slice(data.payload);
@@ -492,94 +555,155 @@ where
     Ok(highest)
 }
 
-/// Reads the data pages of the log with `epoch`, up to the last completed
-/// flush.
+/// A valid data page found on the device.
+struct Found {
+    /// Where it was read from.
+    page_id: PageId,
+    /// Its fixed fields.
+    meta: PageMeta,
+    /// Its payload.
+    payload: Vec<u8>,
+}
+
+/// Reads every data page of the log with `epoch` and works out the state
+/// the last complete flush left, then discards the pages of any later,
+/// unfinished flush.
 ///
-/// A page that fails to decode ends the log, unless a *later* flush started
-/// after it: flushes are written one after another, each synced before the
-/// next starts, so a later flush proves the damaged page was once durable.
-/// That is corruption, and it is an error. Pages of the unfinished flush
-/// itself may reach the device in any order, but only its first page
-/// carries a start mark, so they never look like a later flush.
+/// A flush is complete when all of the pages it says it wrote are valid.
+/// The last acknowledged flush is always complete: later flushes write
+/// only home pages past its end and the tail slot it did not use. So the
+/// log is the state of the highest complete flush `C`: home pages from 0
+/// up to the first gap, then `C`'s tail copy, if it wrote one. A valid page
+/// at or below `C`'s end after a gap, or a tail copy of `C` that does not
+/// follow the home pages, means a page that was once durable is damaged:
+/// that is corruption, an error, and nothing is discarded.
 fn scan_pages<D: BlockDevice>(device: &mut D, epoch: u64) -> Result<Scanned, WalError>
 where
     WalError: From<D::Error>,
 {
-    let page_count = device.page_count();
     let mut page = [0u8; PAGE_SIZE];
-    let mut stream = Vec::new();
-    // Bytes of `stream` and the next page as of the last completed flush.
-    let mut committed: (usize, PageId) = (0, 1);
-
-    let mut page_id: PageId = 1;
-    while page_id < page_count {
+    let mut found: Vec<Found> = Vec::new();
+    // Pages that are not blank but did not decode as this log's page in
+    // the right place: torn, foreign, or damaged.
+    let mut damaged: Vec<PageId> = Vec::new();
+    for page_id in 1..device.page_count() {
         device.read_page(page_id, &mut page)?;
-        match decode_data_page(&page, epoch, page_id) {
-            Ok(data) => {
-                stream.extend_from_slice(data.payload);
-                if data.ends_flush {
-                    committed = (stream.len(), page_id + 1);
-                }
-            }
-            Err(error) => {
-                if flush_started_after(device, epoch, page_id)? {
-                    return Err(WalError::Corrupted(
-                        Lsn::new(0),
-                        alloc::format!("WAL page {page_id}: {error}"),
-                    ));
-                }
-                break;
-            }
+        match decode_data_page(&page, epoch) {
+            Ok(data) if in_place(page_id, &data.meta) => found.push(Found {
+                page_id,
+                meta: data.meta,
+                payload: data.payload.to_vec(),
+            }),
+            Ok(_)
+            | Err(WalPageError::WrongEpoch { .. } | WalPageError::BadChecksum)
+            | Err(WalPageError::BadLength(_)) => damaged.push(page_id),
+            Err(_) => {}
         }
-        page_id += 1;
     }
 
-    stream.truncate(committed.0);
+    let max_seq = found.iter().map(|f| f.meta.seq).max().unwrap_or(0);
+    let committed = highest_complete_seq(&found);
+
+    // Home pages from stream page 0 up to the first gap.
+    let mut homes: Vec<&Found> = found
+        .iter()
+        .filter(|f| !f.meta.tail && f.meta.seq <= committed)
+        .collect();
+    homes.sort_by_key(|f| f.meta.index);
+    let full_pages = homes
+        .iter()
+        .zip(0u64..)
+        .take_while(|(f, index)| f.meta.index == *index)
+        .count() as u64;
+    if let Some(stray) = homes.get(usize::try_from(full_pages).unwrap_or(usize::MAX)) {
+        return Err(WalError::Corrupted(
+            Lsn::new(0),
+            alloc::format!(
+                "WAL page {} is damaged or missing before page {}",
+                home_page(full_pages),
+                stray.page_id
+            ),
+        ));
+    }
+
+    let tail = found
+        .iter()
+        .find(|f| f.meta.tail && f.meta.seq == committed && committed > 0);
+    if let Some(tail) = tail
+        && tail.meta.index != full_pages
+    {
+        return Err(WalError::Corrupted(
+            Lsn::new(0),
+            alloc::format!(
+                "WAL page {} is damaged or missing before the tail",
+                home_page(full_pages)
+            ),
+        ));
+    }
+    let tail_slot = tail.and_then(|t| TAIL_SLOTS.iter().position(|&slot| slot == t.page_id));
+
+    let mut stream = Vec::new();
+    for home in homes
+        .iter()
+        .take(usize::try_from(full_pages).unwrap_or(usize::MAX))
+    {
+        stream.extend_from_slice(&home.payload);
+    }
+    let tail_bytes = tail.map(|t| t.payload.clone()).unwrap_or_default();
+    stream.extend_from_slice(&tail_bytes);
+
+    // Discard what an unfinished flush left (its pages carry a higher
+    // sequence number) and every damaged page, none of which is part of
+    // the log. An older valid copy in the unused tail slot is harmless and
+    // kept: the next flush writes over it.
+    let mut discard: Vec<PageId> = found
+        .iter()
+        .filter(|f| f.meta.seq > committed)
+        .map(|f| f.page_id)
+        .chain(damaged)
+        .collect();
+    discard.sort_unstable();
+    discard.dedup();
+    let blank = [0u8; PAGE_SIZE];
+    for &page_id in &discard {
+        device.write_page(page_id, &blank)?;
+    }
+    if !discard.is_empty() {
+        device.flush()?;
+    }
+
     Ok(Scanned {
         stream,
-        next_page: committed.1,
+        full_pages,
+        tail: tail_bytes,
+        tail_slot,
+        max_seq,
     })
 }
 
-/// Whether a valid page after `bad` starts a flush of this log.
-fn flush_started_after<D: BlockDevice>(
-    device: &mut D,
-    epoch: u64,
-    bad: PageId,
-) -> Result<bool, WalError>
-where
-    WalError: From<D::Error>,
-{
-    let mut page = [0u8; PAGE_SIZE];
-    for page_id in bad + 1..device.page_count() {
-        device.read_page(page_id, &mut page)?;
-        if decode_data_page(&page, epoch, page_id).is_ok_and(|data| data.starts_flush) {
-            return Ok(true);
-        }
+/// Whether a decoded page sits where its fields say it belongs.
+fn in_place(page_id: PageId, meta: &PageMeta) -> bool {
+    if meta.tail {
+        TAIL_SLOTS.contains(&page_id)
+    } else {
+        page_id >= FIRST_HOME_PAGE && home_page(meta.index) == page_id
     }
-    Ok(false)
 }
 
-/// Zeroes every non-blank page from `from` to the end of the device, then
-/// syncs, so pages of an unfinished flush can never be read back later.
-fn discard_from<D: BlockDevice>(device: &mut D, from: PageId) -> Result<(), WalError>
-where
-    WalError: From<D::Error>,
-{
-    let blank = [0u8; PAGE_SIZE];
-    let mut page = [0u8; PAGE_SIZE];
-    let mut wrote = false;
-    for page_id in from..device.page_count() {
-        device.read_page(page_id, &mut page)?;
-        if page != blank {
-            device.write_page(page_id, &blank)?;
-            wrote = true;
+/// The highest flush sequence number all of whose pages were found valid,
+/// or 0 if there is none (an empty log).
+fn highest_complete_seq(found: &[Found]) -> u64 {
+    let mut seqs: Vec<(u64, u32)> = found.iter().map(|f| (f.meta.seq, f.meta.count)).collect();
+    seqs.sort_unstable();
+    let mut best = 0;
+    for group in seqs.chunk_by(|a, b| a.0 == b.0) {
+        let (seq, count) = group[0];
+        let consistent = group.iter().all(|&(_, c)| c == count);
+        if consistent && u32::try_from(group.len()).is_ok_and(|n| n == count) {
+            best = best.max(seq);
         }
     }
-    if wrote {
-        device.flush()?;
-    }
-    Ok(())
+    best
 }
 
 #[cfg(test)]

@@ -50,21 +50,34 @@ flowchart TB
 ### Layout (`relvar_storage_core::wal_page`)
 
 ```text
-page 0 (header): [magic "RELVWAL3"][epoch u64 LE][crc32 u32 LE][zeros…]
-page n >= 1    : [crc32 u32 LE][epoch u64 LE][index u64 LE][used u32 LE]
-                 [payload: low 30 bits of `used` bytes][zeros…]
+page 0      : header [magic "RELVWAL4"][epoch u64][crc32 u32][zeros…]
+pages 1, 2  : the two tail slots
+pages 3..   : home pages; stream page k lives at page 3 + k
+
+data page   : [crc32 u32][epoch u64][index u64][seq u64][count u32]
+              [used u32][payload: low 31 bits of `used` bytes][zeros…]
 ```
 
-- The payloads of pages 1, 2, … in order form a stream of the existing
-  record frames, `[lsn u64][len u64][postcard record][crc32]`
-  (`encode_frame` / `decode_frames`).
-- Bit 30 of `used` marks the **first** page of a flush, and bit 31 marks
-  the **last**.
-- **Each flush starts on a fresh page** and holds whole frames. A page that
-  holds durable records is never rewritten, so a torn write can only
-  damage the flush in progress.
-- Each data page's CRC covers its epoch, index, `used` and payload. The
-  index catches a page written to the wrong place.
+All integers are little-endian.
+
+- The record frames, `[lsn u64][len u64][postcard record][crc32]`
+  (`encode_frame` / `decode_frames`), form one byte stream that is cut into
+  page-sized pieces. `index` is a page's position in that stream.
+- **Full pages go home once.** When stream page `k` is full, it is written
+  to page `3 + k`, which has never held durable data. It is never written
+  again.
+- **The tail alternates between two slots.** The last, partly filled
+  stream page (the tail) is kept in a tail slot. Each flush that extends it
+  writes the new copy to the slot that does *not* hold the current copy.
+  The top bit of `used` marks a slot copy.
+- So **a durable page is never written over**, and a torn write can only
+  damage the flush in progress. A small commit rewrites one page, and the
+  log does not grow.
+- `seq` numbers flush attempts (a retry after an error gets a new one), and
+  `count` is how many pages the attempt writes. A flush is **complete** when
+  all `count` of its pages are valid.
+- Each data page's CRC covers everything after the CRC up to the end of
+  its payload, so a torn page fails the check.
 - **Epochs.** `create_on` gives the new log an epoch higher than any it
   finds on the device, even in pages with a damaged header. A page from an
   older log therefore never reads as part of the new one.
@@ -76,9 +89,9 @@ sequenceDiagram
   participant D as BlockDevice
   C->>W: log(records)
   C->>W: flush()
-  W->>D: write_page(n, first, start bit)
-  W->>D: write_page(n+1..m, …)
-  W->>D: write_page(m, last, end bit)
+  Note over W: stream = tail + buffer, cut into pages
+  W->>D: write_page(3 + k, …) for each page that became full
+  W->>D: write_page(other slot, new tail)
   W->>D: flush() (fsync)
   W-->>C: durable
 ```
@@ -88,17 +101,32 @@ sequenceDiagram
 1. **Torn creation.** A blank device, a partial first page that is the
    start of a header, or a damaged header with no data pages means
    `create_on` crashed. The log is re-initialized empty.
-2. **Scan.** Data pages are read in order. The log ends after the last page
-   that carries the end mark. Pages after that point belong to a flush
-   whose sync never returned, so it was never acknowledged. Those pages are
-   zeroed on the device, and the next flush is written over them.
-3. **Corruption.** Pages within one unsynced flush may reach the device in
-   any order, but only a flush's first page carries the start mark. A
-   damaged page followed by a valid page with a start mark therefore proves
-   that a later flush began after the damaged page was synced. That is
-   corruption, and `open_on` fails without changing the device.
-4. **Frames.** Flushes hold whole frames, so a frame that does not decode
-   inside completed flushes is corruption, not a torn write.
+2. **Scan.** Every data page is read and checked. Pages that decode but
+   sit in the wrong place (a home page at the wrong position, or a slot
+   copy outside the slots) count as damaged.
+3. **The last complete flush.** The last acknowledged flush is always
+   complete on the device: later flushes write only home pages past its
+   end and the slot it did not use. So the log is the state that the
+   complete flush with the highest `seq` left: the home pages from stream
+   page 0 up to the first gap, then that flush's tail copy, if it wrote
+   one. A flush that was not acknowledged but did reach the device in full
+   counts too. That is the same as a sync that succeeded just before the
+   crash.
+4. **Discard.** Pages of a later, unfinished flush (a higher `seq`) and
+   damaged pages are zeroed on the device. An older valid copy in the
+   unused slot is harmless and kept: the next flush writes over it.
+5. **Corruption.** A valid home page past a gap, or a tail copy that does
+   not follow the home pages, means a page that was once durable is
+   damaged. That is corruption, and `open_on` fails without changing the
+   device. Damage to the last flush's own pages looks like a torn write
+   and rolls back to the flush before it, as with any WAL.
+6. **Frames.** Flushes hold whole frames, so a frame that does not decode
+   inside the recovered stream is corruption, not a torn write.
+
+A property test (`crash_mid_flush_keeps_every_earlier_flush`) crashes a
+flush with every subset of its page writes landing and one page maybe torn,
+and checks that reopening finds every earlier record and either all of the
+last flush or none of it.
 
 ### Catalog
 
@@ -112,13 +140,17 @@ part of #1250.
   partition, or its own range of a shared flash part, through the same
   `BlockDevice` driver as the heaps.
 - **The on-disk WAL changes.** `wal.log` is now pages, with magic
-  `RELVWAL3`. The old byte-stream format (`RELVAR01` and `RELVAR02`) and its
+  `RELVWAL4`. The old byte-stream format (`RELVAR01` and `RELVAR02`) and its
   legacy decoder are removed. No migration is needed (see Context).
-- **Space per flush.** Every flush takes at least one page, so a single
-  commit costs 4 KB of log. That is fine on a host. On flash it argues for
-  WAL truncation at checkpoint, which does not exist yet (the log only
-  grows, capped at `MAX_WAL_SIZE`), and possibly for packing small flushes.
-  Both are follow-up work.
+- **Space and speed per flush.** A small flush costs one page write and a
+  sync, and the log grows only when a page fills. An earlier draft started
+  every flush on a fresh page. That cost 4 KB of log per commit and made the
+  write benchmarks 15 to 32% slower than the old byte-stream WAL. With the
+  tail slots, they are on par with it (see the PR for numbers). The log
+  still only grows, capped at `MAX_WAL_SIZE`: truncating it at checkpoint is
+  follow-up work.
+- **Flash wear.** The two tail slots take most of the writes. On flash
+  without a wear-levelling layer, the board's driver should spread them.
 - **Discarding a torn tail writes zero pages** instead of truncating a file,
   so it works on any device.
 - The WAL is still read into memory in full for recovery. Streaming

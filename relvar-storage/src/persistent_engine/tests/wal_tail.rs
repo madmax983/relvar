@@ -1,7 +1,8 @@
 //! Regression tests: a torn final WAL flush (crash mid-flush) ends the log
 //! instead of making the database unopenable, while corruption in the
 //! middle of the log is still rejected. The WAL is CRC-checked pages on a
-//! block device (ADR 0002).
+//! block device (ADR 0002): page 0 is the header, pages 1 and 2 are the
+//! tail slots, and full pages follow from page 3.
 
 use super::common::*;
 use crate::persistent_engine::*;
@@ -14,10 +15,22 @@ use tempfile::TempDir;
 const PAGE: usize = relvar_storage_core::page::PAGE_SIZE;
 const HEADER: usize = relvar_storage_core::wal_page::DATA_PAGE_HEADER;
 
-/// Payload length recorded in a WAL data page (low 30 bits of `used`).
+/// Payload length recorded in a WAL data page (low 31 bits of `used`).
 fn payload_len(page: &[u8]) -> usize {
-    let used = u32::from_le_bytes(page[20..24].try_into().unwrap());
-    (used & ((1 << 30) - 1)) as usize
+    let used = u32::from_le_bytes(page[32..36].try_into().unwrap());
+    (used & !(1 << 31)) as usize
+}
+
+/// Byte offset of the page the last flush wrote (the highest `seq`).
+fn latest_page(wal: &[u8]) -> usize {
+    let seq = |page: &[u8]| u64::from_le_bytes(page[20..28].try_into().unwrap());
+    let (index, _) = wal
+        .chunks(PAGE)
+        .enumerate()
+        .skip(1)
+        .max_by_key(|(_, page)| seq(page))
+        .unwrap();
+    index * PAGE
 }
 
 /// Copies every file of `from` into `to`.
@@ -85,8 +98,9 @@ fn test_open_tolerates_torn_final_page_at_every_byte() {
     let source = committed_alice_and_bob();
     let wal = std::fs::read(source.path().join("wal.log")).unwrap();
     assert_eq!(wal.len() % PAGE, 0);
-    let last = wal.len() - PAGE;
-    let covered = HEADER + payload_len(&wal[last..]);
+    // Bob's commit is a small flush: one tail slot copy.
+    let last = latest_page(&wal);
+    let covered = HEADER + payload_len(&wal[last..last + PAGE]);
 
     for byte in 0..covered {
         let mut torn = wal.clone();
@@ -100,6 +114,11 @@ fn test_open_tolerates_wal_cut_inside_final_page() {
     let source = committed_alice_and_bob();
     let wal = std::fs::read(source.path().join("wal.log")).unwrap();
     let last = wal.len() - PAGE;
+    assert_eq!(
+        latest_page(&wal),
+        last,
+        "Bob's commit is the file's last page"
+    );
     for cut in [last, last + 1, last + PAGE / 2, wal.len() - 1] {
         assert_recovers_without_bob(source.path(), &wal[..cut], &format!("cut at {cut}"));
     }
@@ -122,12 +141,21 @@ fn test_open_tolerates_torn_wal_header() {
 
 #[test]
 fn test_open_rejects_corruption_followed_by_valid_flushes() {
-    let dir = committed_alice_and_bob();
+    let dir = TempDir::new().unwrap();
+    let mut engine = PersistentEngine::open(dir.path()).unwrap();
+    engine.create_relation("TEST", test_rel_type()).unwrap();
+    let long_name = "x".repeat(300);
+    for id in 0..40i64 {
+        engine
+            .insert_tuple("TEST", tuple! { id: id, name: long_name.as_str() })
+            .unwrap();
+    }
+    drop(engine);
     let path = dir.path().join("wal.log");
     let mut wal = std::fs::read(&path).unwrap();
-    assert!(wal.len() / PAGE > 3, "expected several flushes");
-    // Flip a payload byte of the first data page: later flushes follow it.
-    wal[PAGE + HEADER + 1] ^= 0xFF;
+    assert!(wal.len() / PAGE > 4, "expected full pages after the slots");
+    // Flip a payload byte of the first full page: later flushes follow it.
+    wal[3 * PAGE + HEADER + 1] ^= 0xFF;
     std::fs::write(&path, &wal).unwrap();
 
     let result = PersistentEngine::open(dir.path());

@@ -2,29 +2,33 @@
 //!
 //! The WAL lives in its own block device (a file on a host, a flash
 //! partition on a board). Its pages hold the CRC-framed records from
-//! [`wal`](crate::wal) as a byte stream, split across pages. See
+//! [`wal`](crate::wal) as one byte stream, cut into page-sized pieces. See
 //! `docs/adr/0002-wal-on-block-device.md`.
 //!
 //! ```text
-//! page 0 (header): [magic "RELVWAL3"][epoch u64 LE][crc32 u32 LE][zeros…]
-//! page n >= 1    : [crc32 u32 LE][epoch u64 LE][index u64 LE][used u32 LE]
-//!                  [payload: `used` bytes][zeros…]
+//! page 0      : header [magic "RELVWAL4"][epoch u64 LE][crc32 u32 LE][zeros…]
+//! pages 1, 2  : the two tail slots
+//! pages 3..   : home pages; stream page k lives at page 3 + k
+//!
+//! data page   : [crc32 u32][epoch u64][index u64][seq u64][count u32]
+//!               [used u32][payload: `used` bytes][zeros…]   (all LE)
 //! ```
 //!
-//! The top two bits of `used` mark the first and the last page of a flush.
-//! Each flush starts on a fresh page and holds whole frames, so the log ends
-//! after the last page marked as a flush's end. Pages after it belong to a
-//! flush that never finished (a crash before its `fsync`), and recovery
-//! discards them. A damaged page followed by a valid *start* mark is
-//! different: flushes run one at a time, each synced before the next
-//! starts, so the damaged page was durable, and that is corruption.
+//! Stream page `k` is written to its home page once, when it is full. The
+//! last, partly filled stream page (the *tail*) lives in a tail slot
+//! instead, and each flush that extends it writes the new copy to the slot
+//! that does *not* hold the current one. So a small flush costs one page
+//! write and the log does not grow, and a durable page is never written
+//! over: a torn write can only damage the flush in progress.
 //!
+//! - `seq` numbers flush attempts, and `count` is how many pages the attempt
+//!   writes. A flush is complete when all `count` of its pages are valid.
+//! - The top bit of `used` marks a tail slot copy.
 //! - The header's CRC covers the magic and the epoch.
-//! - A data page's CRC covers its epoch, index, `used`, and payload, so a
-//!   torn page write fails the check.
+//! - A data page's CRC covers everything after it up to the end of the
+//!   payload, so a torn page write fails the check.
 //! - Every page carries the log's epoch. Re-creating a log bumps it, so
 //!   pages left over from an older log never read as part of the new one.
-//! - The index catches a page written to the wrong place.
 //!
 //! [`BlockDevice`]: crate::device::BlockDevice
 
@@ -33,32 +37,55 @@ use crate::page::{PAGE_SIZE, PageId};
 use thiserror::Error;
 
 /// Magic at the start of a WAL device's header page.
-pub const WAL_PAGE_MAGIC: &[u8; 8] = b"RELVWAL3";
+pub const WAL_PAGE_MAGIC: &[u8; 8] = b"RELVWAL4";
+
+/// The device pages of the two tail slots.
+pub const TAIL_SLOTS: [PageId; 2] = [1, 2];
+
+/// The device page of stream page 0; stream page `k` lives at
+/// `FIRST_HOME_PAGE + k`.
+pub const FIRST_HOME_PAGE: PageId = 3;
 
 /// Bytes of the fixed fields at the start of a data page.
-pub const DATA_PAGE_HEADER: usize = 24;
+pub const DATA_PAGE_HEADER: usize = 36;
 
 /// Payload bytes a data page can hold.
 pub const DATA_PAGE_CAPACITY: usize = PAGE_SIZE - DATA_PAGE_HEADER;
 
-/// Top bit of `used`: this page ends a flush.
-const END_OF_FLUSH: u32 = 1 << 31;
-
-/// Second bit of `used`: this page starts a flush.
-const START_OF_FLUSH: u32 = 1 << 30;
+/// Top bit of `used`: the page is a tail slot copy.
+const TAIL_COPY: u32 = 1 << 31;
 
 /// The bits of `used` that hold the payload length.
-const LENGTH_MASK: u32 = START_OF_FLUSH - 1;
+const LENGTH_MASK: u32 = TAIL_COPY - 1;
+
+/// The device page that holds stream page `index` once it is full.
+#[must_use]
+pub const fn home_page(index: u64) -> PageId {
+    FIRST_HOME_PAGE.saturating_add(index)
+}
+
+/// The fixed fields of a data page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageMeta {
+    /// Epoch of the log the page belongs to.
+    pub epoch: u64,
+    /// Position of the page in the log's byte stream.
+    pub index: u64,
+    /// The flush attempt that wrote the page.
+    pub seq: u64,
+    /// How many pages that flush attempt writes.
+    pub count: u32,
+    /// Whether this is a tail slot copy rather than a home page.
+    pub tail: bool,
+}
 
 /// A decoded data page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DataPage<'a> {
+    /// The page's fixed fields.
+    pub meta: PageMeta,
     /// The frame bytes the page holds.
     pub payload: &'a [u8],
-    /// Whether this is the first page of a flush.
-    pub starts_flush: bool,
-    /// Whether this is the last page of a flush.
-    pub ends_flush: bool,
 }
 
 /// Why a WAL page did not decode.
@@ -80,14 +107,6 @@ pub enum WalPageError {
         found: u64,
         /// Epoch of the log being read.
         expected: u64,
-    },
-    /// The page records a different position than the one it was read from.
-    #[error("WAL page records index {found}, read from {expected}")]
-    WrongIndex {
-        /// Index in the page.
-        found: u64,
-        /// Index the page was read from.
-        expected: PageId,
     },
     /// The page's `used` length is larger than a page can hold.
     #[error("WAL page claims {0} payload bytes")]
@@ -144,62 +163,47 @@ fn data_page_crc(page: &[u8; PAGE_SIZE], used: usize) -> u32 {
     crc32(&page[4..DATA_PAGE_HEADER + used])
 }
 
-/// Encodes data page `index` of the log with `epoch`, holding `payload`.
-/// `starts_flush` and `ends_flush` mark the first and last page a flush
-/// writes (a one-page flush sets both).
+/// Encodes a data page with the fields in `meta`, holding `payload`.
 ///
 /// # Errors
 /// [`WalPageError::PayloadTooLarge`] if `payload` is longer than
 /// [`DATA_PAGE_CAPACITY`].
-pub fn encode_data_page(
-    epoch: u64,
-    index: PageId,
-    payload: &[u8],
-    starts_flush: bool,
-    ends_flush: bool,
-) -> Result<[u8; PAGE_SIZE], WalPageError> {
+pub fn encode_data_page(meta: &PageMeta, payload: &[u8]) -> Result<[u8; PAGE_SIZE], WalPageError> {
     if payload.len() > DATA_PAGE_CAPACITY {
         return Err(WalPageError::PayloadTooLarge(payload.len()));
     }
     let mut page = [0u8; PAGE_SIZE];
-    page[4..12].copy_from_slice(&epoch.to_le_bytes());
-    page[12..20].copy_from_slice(&index.to_le_bytes());
-    // Fits: payload.len() <= DATA_PAGE_CAPACITY <= LENGTH_MASK.
-    let mut used = payload.len() as u32;
-    if starts_flush {
-        used |= START_OF_FLUSH;
+    page[4..12].copy_from_slice(&meta.epoch.to_le_bytes());
+    page[12..20].copy_from_slice(&meta.index.to_le_bytes());
+    page[20..28].copy_from_slice(&meta.seq.to_le_bytes());
+    page[28..32].copy_from_slice(&meta.count.to_le_bytes());
+    let mut used =
+        u32::try_from(payload.len()).map_err(|_| WalPageError::PayloadTooLarge(payload.len()))?;
+    if meta.tail {
+        used |= TAIL_COPY;
     }
-    if ends_flush {
-        used |= END_OF_FLUSH;
-    }
-    page[20..24].copy_from_slice(&used.to_le_bytes());
+    page[32..36].copy_from_slice(&used.to_le_bytes());
     page[DATA_PAGE_HEADER..DATA_PAGE_HEADER + payload.len()].copy_from_slice(payload);
     let crc = data_page_crc(&page, payload.len());
     page[..4].copy_from_slice(&crc.to_le_bytes());
     Ok(page)
 }
 
-/// Decodes data page `index` of the log with `epoch`.
+/// Decodes a data page of the log with `epoch`. The caller checks that
+/// the page's index and kind match where it was read from.
 ///
 /// # Errors
 /// [`WalPageError::Blank`] for an unwritten page,
 /// [`WalPageError::BadLength`] or [`WalPageError::BadChecksum`] for a torn
-/// or corrupted page, and [`WalPageError::WrongEpoch`] or
-/// [`WalPageError::WrongIndex`] for a page that is not this log's page
-/// `index`.
-pub fn decode_data_page(
-    page: &[u8; PAGE_SIZE],
-    epoch: u64,
-    index: PageId,
-) -> Result<DataPage<'_>, WalPageError> {
+/// or corrupted page, and [`WalPageError::WrongEpoch`] for a page of
+/// another log.
+pub fn decode_data_page(page: &[u8; PAGE_SIZE], epoch: u64) -> Result<DataPage<'_>, WalPageError> {
     if page.iter().all(|&b| b == 0) {
         return Err(WalPageError::Blank);
     }
-    let used_raw = read_u32(page, 20);
-    let starts_flush = used_raw & START_OF_FLUSH != 0;
-    let ends_flush = used_raw & END_OF_FLUSH != 0;
-    let used_len = used_raw & LENGTH_MASK;
-    let used = usize::try_from(used_len).map_err(|_| WalPageError::BadLength(used_raw))?;
+    let used_raw = read_u32(page, 32);
+    let used =
+        usize::try_from(used_raw & LENGTH_MASK).map_err(|_| WalPageError::BadLength(used_raw))?;
     if used > DATA_PAGE_CAPACITY {
         return Err(WalPageError::BadLength(used_raw));
     }
@@ -213,17 +217,15 @@ pub fn decode_data_page(
             expected: epoch,
         });
     }
-    let found_index = read_u64(page, 12);
-    if found_index != index {
-        return Err(WalPageError::WrongIndex {
-            found: found_index,
-            expected: index,
-        });
-    }
     Ok(DataPage {
+        meta: PageMeta {
+            epoch,
+            index: read_u64(page, 12),
+            seq: read_u64(page, 20),
+            count: read_u32(page, 28),
+            tail: used_raw & TAIL_COPY != 0,
+        },
         payload: &page[DATA_PAGE_HEADER..DATA_PAGE_HEADER + used],
-        starts_flush,
-        ends_flush,
     })
 }
 

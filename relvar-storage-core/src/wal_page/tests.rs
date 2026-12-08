@@ -1,6 +1,16 @@
 use super::*;
 use proptest::prelude::*;
 
+fn meta(epoch: u64, index: u64) -> PageMeta {
+    PageMeta {
+        epoch,
+        index,
+        seq: 1,
+        count: 1,
+        tail: false,
+    }
+}
+
 #[test]
 fn header_round_trip() {
     assert_eq!(decode_header(&encode_header(7)), Ok(7));
@@ -27,26 +37,39 @@ fn corrupt_header_epoch_fails_checksum() {
 
 #[test]
 fn data_page_round_trip() {
-    let page = encode_data_page(3, 5, b"frames", true, true).unwrap();
-    let decoded = decode_data_page(&page, 3, 5).unwrap();
+    let written = PageMeta {
+        epoch: 3,
+        index: 5,
+        seq: 42,
+        count: 7,
+        tail: true,
+    };
+    let page = encode_data_page(&written, b"frames").unwrap();
+    let decoded = decode_data_page(&page, 3).unwrap();
     assert_eq!(decoded.payload, b"frames");
-    assert!(decoded.starts_flush && decoded.ends_flush);
+    assert_eq!(decoded.meta, written);
+}
+
+#[test]
+fn home_and_tail_copies_are_told_apart() {
+    let page = encode_data_page(&meta(1, 0), b"x").unwrap();
+    assert!(!decode_data_page(&page, 1).unwrap().meta.tail);
 }
 
 #[test]
 fn full_and_empty_payloads_round_trip() {
     let full = [0xA5u8; DATA_PAGE_CAPACITY];
-    let page = encode_data_page(1, 1, &full, true, true).unwrap();
-    assert_eq!(decode_data_page(&page, 1, 1).unwrap().payload, &full[..]);
-    let page = encode_data_page(1, 2, &[], true, true).unwrap();
-    assert_eq!(decode_data_page(&page, 1, 2).unwrap().payload, &[][..]);
+    let page = encode_data_page(&meta(1, 0), &full).unwrap();
+    assert_eq!(decode_data_page(&page, 1).unwrap().payload, &full[..]);
+    let page = encode_data_page(&meta(1, 1), &[]).unwrap();
+    assert_eq!(decode_data_page(&page, 1).unwrap().payload, &[][..]);
 }
 
 #[test]
 fn oversized_payload_is_rejected() {
     let big = [0u8; DATA_PAGE_CAPACITY + 1];
     assert_eq!(
-        encode_data_page(1, 1, &big, true, true),
+        encode_data_page(&meta(1, 0), &big),
         Err(WalPageError::PayloadTooLarge(DATA_PAGE_CAPACITY + 1))
     );
 }
@@ -54,16 +77,16 @@ fn oversized_payload_is_rejected() {
 #[test]
 fn blank_data_page_is_blank() {
     assert_eq!(
-        decode_data_page(&[0u8; PAGE_SIZE], 1, 1),
+        decode_data_page(&[0u8; PAGE_SIZE], 1),
         Err(WalPageError::Blank)
     );
 }
 
 #[test]
 fn page_from_older_log_is_wrong_epoch() {
-    let page = encode_data_page(1, 4, b"old", true, true).unwrap();
+    let page = encode_data_page(&meta(1, 4), b"old").unwrap();
     assert_eq!(
-        decode_data_page(&page, 2, 4),
+        decode_data_page(&page, 2),
         Err(WalPageError::WrongEpoch {
             found: 1,
             expected: 2
@@ -72,38 +95,24 @@ fn page_from_older_log_is_wrong_epoch() {
 }
 
 #[test]
-fn misplaced_page_is_wrong_index() {
-    let page = encode_data_page(1, 4, b"x", true, true).unwrap();
-    assert_eq!(
-        decode_data_page(&page, 1, 5),
-        Err(WalPageError::WrongIndex {
-            found: 4,
-            expected: 5
-        })
-    );
-}
-
-#[test]
 fn absurd_length_is_bad_length() {
-    let mut page = encode_data_page(1, 1, b"x", true, true).unwrap();
-    page[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
+    let mut page = encode_data_page(&meta(1, 0), b"x").unwrap();
+    page[32..36].copy_from_slice(&LENGTH_MASK.to_le_bytes());
     assert_eq!(
-        decode_data_page(&page, 1, 1),
-        Err(WalPageError::BadLength(u32::MAX))
+        decode_data_page(&page, 1),
+        Err(WalPageError::BadLength(LENGTH_MASK))
     );
 }
 
 #[test]
-fn end_of_flush_flag_round_trips() {
-    let page = encode_data_page(1, 1, b"mid", false, false).unwrap();
-    let decoded = decode_data_page(&page, 1, 1).unwrap();
-    assert_eq!(decoded.payload, b"mid");
-    assert!(!decoded.starts_flush);
-    assert!(!decoded.ends_flush);
-    let page = encode_data_page(1, 2, b"first", true, false).unwrap();
-    let decoded = decode_data_page(&page, 1, 2).unwrap();
-    assert!(decoded.starts_flush);
-    assert!(!decoded.ends_flush);
+fn home_pages_follow_the_slots() {
+    assert_eq!(home_page(0), FIRST_HOME_PAGE);
+    assert!(
+        TAIL_SLOTS
+            .iter()
+            .all(|&slot| slot < FIRST_HOME_PAGE && slot > 0)
+    );
+    assert_eq!(home_page(u64::MAX), PageId::MAX);
 }
 
 proptest! {
@@ -115,23 +124,27 @@ proptest! {
         byte in 0usize..(DATA_PAGE_HEADER + 64),
         bit in 0u8..8,
     ) {
-        let mut page = encode_data_page(9, 3, &payload, true, true).unwrap();
+        let mut page = encode_data_page(&meta(9, 3), &payload).unwrap();
         let covered = DATA_PAGE_HEADER + payload.len();
         prop_assume!(byte < covered);
         page[byte] ^= 1 << bit;
-        prop_assert!(decode_data_page(&page, 9, 3).is_err());
+        prop_assert!(decode_data_page(&page, 9).is_err());
     }
 
-    /// Encode then decode is the identity on payload, epoch and index.
+    /// Encode then decode is the identity on payload and fields.
     #[test]
     fn data_page_round_trips(
         payload in proptest::collection::vec(any::<u8>(), 0..DATA_PAGE_CAPACITY),
         epoch in any::<u64>(),
         index in any::<u64>(),
+        seq in any::<u64>(),
+        count in any::<u32>(),
+        tail in any::<bool>(),
     ) {
-        let page = encode_data_page(epoch, index, &payload, true, true).unwrap();
-        let decoded = decode_data_page(&page, epoch, index).unwrap();
+        let written = PageMeta { epoch, index, seq, count, tail };
+        let page = encode_data_page(&written, &payload).unwrap();
+        let decoded = decode_data_page(&page, epoch).unwrap();
         prop_assert_eq!(decoded.payload, &payload[..]);
-        prop_assert!(decoded.ends_flush);
+        prop_assert_eq!(decoded.meta, written);
     }
 }
