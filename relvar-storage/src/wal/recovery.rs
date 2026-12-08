@@ -57,10 +57,7 @@ pub struct AnalysisResult {
 /// # Errors
 ///
 /// Returns `WalError` if WAL cannot be read or is corrupted.
-pub fn analyze<D: BlockDevice>(wal: &mut WalManager<D>) -> Result<AnalysisResult, WalError>
-where
-    WalError: From<D::Error>,
-{
+pub fn analyze<D: BlockDevice>(wal: &mut WalManager<D>) -> Result<AnalysisResult, WalError> {
     // Scan all records from WAL
     let records = wal.scan()?;
 
@@ -133,10 +130,7 @@ pub struct RecoveryResult {
 /// # Errors
 ///
 /// Returns `WalError` if analysis fails.
-pub fn recover<D: BlockDevice>(wal: &mut WalManager<D>) -> Result<RecoveryResult, WalError>
-where
-    WalError: From<D::Error>,
-{
+pub fn recover<D: BlockDevice>(wal: &mut WalManager<D>) -> Result<RecoveryResult, WalError> {
     // Analysis pass
     let analysis = analyze(wal)?;
 

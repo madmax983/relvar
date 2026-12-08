@@ -37,6 +37,15 @@ pub const DEFAULT_BUFFER_SIZE: usize = 1024 * 1024;
 /// Maximum allowed WAL size (2GB) before rotation is required to prevent OOM.
 pub const MAX_WAL_SIZE: u64 = 2 * 1024 * 1024 * 1024;
 
+/// Maps a block device's error to [`WalError::Device`].
+///
+/// `BlockDevice::Error` is only bounded by [`core::fmt::Debug`], so the
+/// error is kept as its `Debug` rendering, as the heap file does. Any
+/// device works, including a board's own driver.
+fn device_error<E: core::fmt::Debug>(error: E) -> WalError {
+    WalError::Device(alloc::format!("{error:?}"))
+}
+
 /// Maps a framing error from the storage core to the host [`WalError`].
 ///
 /// Serialization failures keep the precise `Record` variant; anything else
@@ -141,10 +150,7 @@ struct Scanned {
     max_seq: u64,
 }
 
-impl<D: BlockDevice> WalManager<D>
-where
-    WalError: From<D::Error>,
-{
+impl<D: BlockDevice> WalManager<D> {
     /// Starts a new, empty log on `device` and initializes the manager.
     ///
     /// Anything already on the device is abandoned: the new log's epoch is
@@ -156,8 +162,10 @@ where
     /// Returns the device's error if the header cannot be written durably.
     pub fn create_on(mut device: D) -> Result<Self, WalError> {
         let epoch = highest_epoch_on(&mut device)?.wrapping_add(1).max(1);
-        device.write_page(0, &encode_header(epoch))?;
-        device.flush()?;
+        device
+            .write_page(0, &encode_header(epoch))
+            .map_err(device_error)?;
+        device.flush().map_err(device_error)?;
         Ok(Self::with_state(
             device,
             epoch,
@@ -191,7 +199,7 @@ where
         }
 
         let mut page = [0u8; PAGE_SIZE];
-        device.read_page(0, &mut page)?;
+        device.read_page(0, &mut page).map_err(device_error)?;
         if device.page_count() == 0 && is_torn_header(&page) {
             // Not even a whole header page, and what is there is the start
             // of one: `create_on` crashed first.
@@ -379,11 +387,13 @@ where
             } else {
                 home_page(index)
             };
-            self.device.write_page(target, &page)?;
+            self.device
+                .write_page(target, &page)
+                .map_err(device_error)?;
         }
 
         // Ensure the pages are durable before acknowledging the records.
-        self.device.flush()?;
+        self.device.flush().map_err(device_error)?;
 
         self.full_pages += full;
         stream.drain(..stream.len() - new_tail_len);
@@ -475,7 +485,9 @@ where
             .map(home_page)
             .chain(self.tail_slot.map(|slot| TAIL_SLOTS[slot]));
         for page_id in reads {
-            self.device.read_page(page_id, &mut page)?;
+            self.device
+                .read_page(page_id, &mut page)
+                .map_err(device_error)?;
             let data = decode_data_page(&page, self.epoch).map_err(|e| {
                 WalError::Corrupted(self.flush_lsn, alloc::format!("page {page_id}: {e}"))
             })?;
@@ -535,14 +547,11 @@ fn is_torn_header(page: &[u8; PAGE_SIZE]) -> bool {
 ///
 /// Reads every data page's epoch field without checking its CRC, so even a
 /// damaged header cannot let a new log reuse an epoch an old page carries.
-fn highest_epoch_on<D: BlockDevice>(device: &mut D) -> Result<u64, WalError>
-where
-    WalError: From<D::Error>,
-{
+fn highest_epoch_on<D: BlockDevice>(device: &mut D) -> Result<u64, WalError> {
     let mut page = [0u8; PAGE_SIZE];
     let mut highest = 0;
     for page_id in 0..device.page_count() {
-        device.read_page(page_id, &mut page)?;
+        device.read_page(page_id, &mut page).map_err(device_error)?;
         let epoch = if page_id == 0 {
             decode_header(&page).unwrap_or(0)
         } else {
@@ -577,17 +586,14 @@ struct Found {
 /// at or below `C`'s end after a gap, or a tail copy of `C` that does not
 /// follow the home pages, means a page that was once durable is damaged:
 /// that is corruption, an error, and nothing is discarded.
-fn scan_pages<D: BlockDevice>(device: &mut D, epoch: u64) -> Result<Scanned, WalError>
-where
-    WalError: From<D::Error>,
-{
+fn scan_pages<D: BlockDevice>(device: &mut D, epoch: u64) -> Result<Scanned, WalError> {
     let mut page = [0u8; PAGE_SIZE];
     let mut found: Vec<Found> = Vec::new();
     // Pages that are not blank but did not decode as this log's page in
     // the right place: torn, foreign, or damaged.
     let mut damaged: Vec<PageId> = Vec::new();
     for page_id in 1..device.page_count() {
-        device.read_page(page_id, &mut page)?;
+        device.read_page(page_id, &mut page).map_err(device_error)?;
         match decode_data_page(&page, epoch) {
             Ok(data) if in_place(page_id, &data.meta) => found.push(Found {
                 page_id,
@@ -666,10 +672,10 @@ where
     discard.dedup();
     let blank = [0u8; PAGE_SIZE];
     for &page_id in &discard {
-        device.write_page(page_id, &blank)?;
+        device.write_page(page_id, &blank).map_err(device_error)?;
     }
     if !discard.is_empty() {
-        device.flush()?;
+        device.flush().map_err(device_error)?;
     }
 
     Ok(Scanned {

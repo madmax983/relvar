@@ -7,21 +7,19 @@
 //!
 //! It abstracts the physical storage details from the transaction management layer.
 
-use crate::FileBlockDevice;
+use crate::collections::{HashMap, HashSet};
 use crate::mvcc::{DEFAULT_VERSION_POOL_CAPACITY, TransactionSnapshot, TxnPool, VersionPool};
+use crate::provider::{CATALOG_DEVICE, DefaultProvider, DeviceProvider};
 use crate::storage::{Catalog, CatalogError, HeapError, HeapFile};
 use crate::wal::TransactionId;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 use relvar_core::constraints::ConstraintCatalog;
 use relvar_core::storage_engine::{RelationMetadata, StorageError};
 use relvar_core::types::RelationType;
 use relvar_core::values::{Relation, Tuple};
 use relvar_storage_core::slotted::TupleId;
-use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
-
-/// The catalog's file in the database directory: a block device holding
-/// the catalog's JSON (see [`Catalog::save_to`]).
-pub const CATALOG_FILE: &str = "catalog.db";
 
 /// A tuple version visible to some snapshot, with its internal address.
 ///
@@ -40,15 +38,15 @@ pub(crate) struct VisibleVersion {
 }
 
 /// Storage Manager handling physical storage operations.
-pub struct StorageManager {
-    /// Base directory for database files.
-    db_path: PathBuf,
-    /// Path to the catalog file.
-    catalog_path: PathBuf,
+///
+/// Its catalog and heaps are block devices from a [`DeviceProvider`].
+pub struct StorageManager<P: DeviceProvider = DefaultProvider> {
+    /// The device holding the catalog.
+    catalog_device: P::Device,
     /// System catalog containing relation metadata.
     catalog: Catalog,
     /// Open heap files, keyed by relation name.
-    heap_files: HashMap<String, HeapFile<FileBlockDevice>>,
+    heap_files: HashMap<String, HeapFile<P::Device>>,
     /// Caller-owned, fixed-capacity MVCC version pool.
     ///
     /// All versioned heap operations (`insert`/`scan`/`gc`) claim version
@@ -57,57 +55,60 @@ pub struct StorageManager {
     /// [`StorageError`](relvar_core::storage_engine::StorageError) and never
     /// panics.
     version_pool: VersionPool,
+    /// Where the devices come from. Declared last: a directory provider
+    /// holds the directory lock, released only after the devices close.
+    provider: P,
 }
 
-impl StorageManager {
-    /// Create a new StorageManager instance.
-    pub fn new<P: AsRef<Path>>(path: P) -> Result<Self, StorageError> {
-        Self::with_version_pool(path, VersionPool::new(DEFAULT_VERSION_POOL_CAPACITY))
+impl<P: DeviceProvider> StorageManager<P> {
+    /// Opens the storage of the database `provider` holds, with a default
+    /// version pool.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the catalog device cannot be opened or read.
+    pub fn new(provider: P) -> Result<Self, StorageError> {
+        Self::with_version_pool(provider, VersionPool::new(DEFAULT_VERSION_POOL_CAPACITY))
     }
 
-    /// Create a new StorageManager with an explicit version pool.
+    /// Opens the storage of the database `provider` holds, with an explicit
+    /// version pool.
     ///
     /// The pool is caller-owned and fixed-capacity: pass a smaller pool to
     /// bound memory on constrained targets. Exhaustion of the pool during
     /// versioned operations fails with a typed error, never a panic.
-    pub fn with_version_pool<P: AsRef<Path>>(
-        path: P,
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the catalog device cannot be opened or read.
+    pub fn with_version_pool(
+        mut provider: P,
         version_pool: VersionPool,
     ) -> Result<Self, StorageError> {
-        let db_path = path.as_ref().to_path_buf();
-
-        if !db_path.exists() {
-            std::fs::create_dir_all(&db_path)
-                .map_err(|e| StorageError::Other(format!("Failed to create directory: {}", e)))?;
-        }
-
-        let catalog_path = db_path.join(CATALOG_FILE);
-
-        let catalog = if catalog_path.exists() {
-            Catalog::load(&catalog_path).map_err(Self::convert_catalog_error)?
-        } else {
-            Catalog::new()
-        };
+        let mut catalog_device = provider.open_device(CATALOG_DEVICE)?;
+        let catalog =
+            Catalog::load_from(&mut catalog_device).map_err(Self::convert_catalog_error)?;
 
         Ok(Self {
-            db_path,
-            catalog_path,
+            catalog_device,
             catalog,
             heap_files: HashMap::new(),
             version_pool,
+            provider,
         })
     }
 
-    /// Save the catalog to disk.
-    fn save_catalog(&self) -> Result<(), StorageError> {
+    /// Save the catalog to its device.
+    fn save_catalog(&mut self) -> Result<(), StorageError> {
         self.catalog
-            .save(&self.catalog_path)
+            .save_to(&mut self.catalog_device)
             .map_err(Self::convert_catalog_error)
     }
 
     /// Convert CatalogError to StorageError.
     fn convert_catalog_error(e: CatalogError) -> StorageError {
         match e {
+            #[cfg(feature = "std")]
             CatalogError::Io(io_err) => {
                 StorageError::Other(format!("Catalog I/O error: {}", io_err))
             }
@@ -174,13 +175,12 @@ impl StorageManager {
             return Err(StorageError::RelationAlreadyExists(name.to_string()));
         }
 
-        // The heap file's name, relative to the database directory.
-        let heap_file_name = format!("{name}.heap");
-        let heap_file_path = self.db_path.join(&heap_file_name);
+        // The heap's device name, relative to the database.
+        let heap_file_name = crate::provider::heap_device(name);
 
         // Create the heap file
-        let heap_file = HeapFile::create(&heap_file_path, relation_type.clone())
-            .map_err(Self::convert_heap_error)?;
+        let device = self.provider.create_device(&heap_file_name)?;
+        let heap_file = HeapFile::create_on_device(device, relation_type.clone());
 
         // Add to catalog
         self.catalog
@@ -242,11 +242,7 @@ impl StorageManager {
         self.heap_files.remove(name);
 
         // Delete heap file
-        let heap_file_path = self.db_path.join(&metadata.heap_file);
-        if heap_file_path.exists() {
-            std::fs::remove_file(&heap_file_path)
-                .map_err(|e| StorageError::Other(format!("Failed to delete heap file: {}", e)))?;
-        }
+        self.provider.remove_device(&metadata.heap_file)?;
 
         Ok(())
     }
@@ -280,12 +276,12 @@ impl StorageManager {
     /// than `&mut self`) so callers can hold disjoint borrows of the version
     /// pool alongside the returned heap file.
     fn get_or_open_heap_file<'a>(
-        db_path: &Path,
+        provider: &mut P,
         catalog: &Catalog,
-        heap_files: &'a mut HashMap<String, HeapFile<FileBlockDevice>>,
+        heap_files: &'a mut HashMap<String, HeapFile<P::Device>>,
         name: &str,
-    ) -> Result<&'a mut HeapFile<FileBlockDevice>, StorageError> {
-        use std::collections::hash_map::Entry;
+    ) -> Result<&'a mut HeapFile<P::Device>, StorageError> {
+        use crate::collections::Entry;
         // Fast path without allocating the key: every insert probes the
         // implicit key and then writes, so this runs twice per tuple.
         if heap_files.contains_key(name) {
@@ -300,11 +296,8 @@ impl StorageManager {
                     .get_relation(name)
                     .map_err(Self::convert_catalog_error)?;
 
-                let heap_file = HeapFile::open(
-                    db_path.join(&metadata.heap_file),
-                    metadata.relation_type.clone(),
-                )
-                .map_err(Self::convert_heap_error)?;
+                let device = provider.open_device(&metadata.heap_file)?;
+                let heap_file = HeapFile::open_on_device(device, metadata.relation_type.clone());
 
                 Ok(entry.insert(heap_file))
             }
@@ -330,8 +323,12 @@ impl StorageManager {
 
         // Get or open heap file. The heap-file cache and the version pool are
         // disjoint fields, so both borrows can be live at once.
-        let heap_file =
-            Self::get_or_open_heap_file(&self.db_path, &self.catalog, &mut self.heap_files, name)?;
+        let heap_file = Self::get_or_open_heap_file(
+            &mut self.provider,
+            &self.catalog,
+            &mut self.heap_files,
+            name,
+        )?;
         let version_pool = &mut self.version_pool;
 
         // Scan with visibility filtering
@@ -351,8 +348,12 @@ impl StorageManager {
         tuple: Tuple,
         txn_id: TransactionId,
     ) -> Result<(), StorageError> {
-        let heap_file =
-            Self::get_or_open_heap_file(&self.db_path, &self.catalog, &mut self.heap_files, name)?;
+        let heap_file = Self::get_or_open_heap_file(
+            &mut self.provider,
+            &self.catalog,
+            &mut self.heap_files,
+            name,
+        )?;
         let version_pool = &mut self.version_pool;
         heap_file
             .insert_tuple_versioned(&tuple, txn_id, version_pool)
@@ -371,8 +372,12 @@ impl StorageManager {
         tuple: &Tuple,
         txn_id: TransactionId,
     ) -> Result<TupleId, StorageError> {
-        let heap_file =
-            Self::get_or_open_heap_file(&self.db_path, &self.catalog, &mut self.heap_files, name)?;
+        let heap_file = Self::get_or_open_heap_file(
+            &mut self.provider,
+            &self.catalog,
+            &mut self.heap_files,
+            name,
+        )?;
         heap_file
             .insert_tuple_versioned(tuple, txn_id, &mut self.version_pool)
             .map_err(Self::convert_heap_error)
@@ -397,8 +402,12 @@ impl StorageManager {
         name: &str,
         tuple: &Tuple,
     ) -> Result<Vec<crate::mvcc::VersionMetadata>, StorageError> {
-        let heap_file =
-            Self::get_or_open_heap_file(&self.db_path, &self.catalog, &mut self.heap_files, name)?;
+        let heap_file = Self::get_or_open_heap_file(
+            &mut self.provider,
+            &self.catalog,
+            &mut self.heap_files,
+            name,
+        )?;
         heap_file
             .versions_of(tuple, &mut self.version_pool)
             .map_err(Self::convert_heap_error)
@@ -422,8 +431,13 @@ impl StorageManager {
     pub(crate) fn heap_file_for_test(
         &mut self,
         name: &str,
-    ) -> Result<&mut HeapFile<FileBlockDevice>, StorageError> {
-        Self::get_or_open_heap_file(&self.db_path, &self.catalog, &mut self.heap_files, name)
+    ) -> Result<&mut HeapFile<P::Device>, StorageError> {
+        Self::get_or_open_heap_file(
+            &mut self.provider,
+            &self.catalog,
+            &mut self.heap_files,
+            name,
+        )
     }
 
     /// Lists the versions of `name` visible to `snapshot`, each with its
@@ -439,8 +453,12 @@ impl StorageManager {
         pool: &TxnPool,
         committed_txns: &HashSet<TransactionId>,
     ) -> Result<Vec<VisibleVersion>, StorageError> {
-        let heap_file =
-            Self::get_or_open_heap_file(&self.db_path, &self.catalog, &mut self.heap_files, name)?;
+        let heap_file = Self::get_or_open_heap_file(
+            &mut self.provider,
+            &self.catalog,
+            &mut self.heap_files,
+            name,
+        )?;
         let mut versions = Vec::new();
         heap_file
             .for_each_visible_version(
@@ -471,8 +489,12 @@ impl StorageManager {
         tuple_id: TupleId,
         txn_id: TransactionId,
     ) -> Result<Option<TransactionId>, StorageError> {
-        let heap_file =
-            Self::get_or_open_heap_file(&self.db_path, &self.catalog, &mut self.heap_files, name)?;
+        let heap_file = Self::get_or_open_heap_file(
+            &mut self.provider,
+            &self.catalog,
+            &mut self.heap_files,
+            name,
+        )?;
         heap_file
             .mark_version_deleted(tuple_id, txn_id, &mut self.version_pool)
             .map_err(Self::convert_heap_error)
@@ -486,8 +508,12 @@ impl StorageManager {
         tuple_id: TupleId,
         previous: Option<TransactionId>,
     ) -> Result<(), StorageError> {
-        let heap_file =
-            Self::get_or_open_heap_file(&self.db_path, &self.catalog, &mut self.heap_files, name)?;
+        let heap_file = Self::get_or_open_heap_file(
+            &mut self.provider,
+            &self.catalog,
+            &mut self.heap_files,
+            name,
+        )?;
         heap_file
             .restore_version_xmax(tuple_id, previous, &mut self.version_pool)
             .map_err(Self::convert_heap_error)
@@ -508,7 +534,7 @@ impl StorageManager {
         let mut changed = 0;
         for name in self.catalog.list_relations() {
             let heap_file = Self::get_or_open_heap_file(
-                &self.db_path,
+                &mut self.provider,
                 &self.catalog,
                 &mut self.heap_files,
                 &name,
@@ -600,7 +626,9 @@ mod tests {
     #[test]
     fn test_create_and_load() {
         let temp_dir = TempDir::new().unwrap();
-        let mut manager = StorageManager::new(temp_dir.path()).unwrap();
+        let mut manager =
+            StorageManager::new(crate::provider::DirectoryProvider::open(temp_dir.path()).unwrap())
+                .unwrap();
 
         manager.create_relation("TEST", test_rel_type()).unwrap();
 
@@ -619,7 +647,9 @@ mod tests {
     #[test]
     fn test_drop_relation() {
         let temp_dir = TempDir::new().unwrap();
-        let mut manager = StorageManager::new(temp_dir.path()).unwrap();
+        let mut manager =
+            StorageManager::new(crate::provider::DirectoryProvider::open(temp_dir.path()).unwrap())
+                .unwrap();
 
         manager.create_relation("TEST", test_rel_type()).unwrap();
         assert!(manager.relation_exists("TEST"));
@@ -633,7 +663,9 @@ mod tests {
     #[test]
     fn test_path_traversal_protection() {
         let temp_dir = TempDir::new().unwrap();
-        let mut manager = StorageManager::new(temp_dir.path()).unwrap();
+        let mut manager =
+            StorageManager::new(crate::provider::DirectoryProvider::open(temp_dir.path()).unwrap())
+                .unwrap();
 
         assert!(manager.create_relation("../evil", test_rel_type()).is_err());
         assert!(manager.create_relation("foo/bar", test_rel_type()).is_err());

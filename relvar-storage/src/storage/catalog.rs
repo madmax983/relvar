@@ -122,19 +122,13 @@ pub enum CatalogError {
     },
 }
 
-impl From<core::convert::Infallible> for CatalogError {
-    fn from(never: core::convert::Infallible) -> Self {
-        match never {}
-    }
-}
-
-impl<E: core::fmt::Debug> From<BlobError<E>> for CatalogError
-where
-    CatalogError: From<E>,
-{
+/// A device's error is kept as its `Debug` rendering (`BlockDevice::Error`
+/// is only bounded by `Debug`), so any device works, including a board's
+/// own driver.
+impl<E: core::fmt::Debug> From<BlobError<E>> for CatalogError {
     fn from(error: BlobError<E>) -> Self {
         match error {
-            BlobError::Device(error) => Self::from(error),
+            BlobError::Device(error) => Self::Device(alloc::format!("{error:?}")),
             BlobError::Corrupted(why) => Self::Corrupted(why.to_string()),
             BlobError::TooLarge { .. } => Self::Serialization("Catalog file too large".to_string()),
         }
@@ -319,23 +313,17 @@ impl Catalog {
     ///
     /// # Errors
     ///
-    /// Returns the device's error if it fails, [`CatalogError::Corrupted`]
+    /// Returns [`CatalogError::Device`] if the device fails, [`CatalogError::Corrupted`]
     /// if the stored catalog is damaged, and otherwise what
     /// [`from_json`](Self::from_json) returns.
-    pub fn load_from<D: BlockDevice>(device: &mut D) -> Result<Self, CatalogError>
-    where
-        CatalogError: From<D::Error>,
-    {
+    pub fn load_from<D: BlockDevice>(device: &mut D) -> Result<Self, CatalogError> {
         Self::load_from_with_limit(device, MAX_CATALOG_SIZE)
     }
 
     fn load_from_with_limit<D: BlockDevice>(
         device: &mut D,
         limit: u64,
-    ) -> Result<Self, CatalogError>
-    where
-        CatalogError: From<D::Error>,
-    {
+    ) -> Result<Self, CatalogError> {
         match read_blob(device, limit)? {
             Some(bytes) => Self::from_json(&bytes),
             None => Ok(Self::new()),
@@ -353,13 +341,10 @@ impl Catalog {
     ///
     /// # Errors
     ///
-    /// Returns the device's error if a write or sync fails (the previous
+    /// Returns [`CatalogError::Device`] if a write or sync fails (the previous
     /// catalog is then kept), and [`CatalogError::Serialization`] if
     /// serialization fails.
-    pub fn save_to<D: BlockDevice>(&self, device: &mut D) -> Result<(), CatalogError>
-    where
-        CatalogError: From<D::Error>,
-    {
+    pub fn save_to<D: BlockDevice>(&self, device: &mut D) -> Result<(), CatalogError> {
         let json = self.to_json()?;
         write_blob(device, &json)?;
         Ok(())

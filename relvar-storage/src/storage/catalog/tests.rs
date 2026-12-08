@@ -458,7 +458,7 @@ fn test_catalog_save_failure_keeps_previous_catalog() {
     device.fail = true;
     assert!(matches!(
         Catalog::new().save_to(&mut device),
-        Err(CatalogError::Io(_))
+        Err(CatalogError::Device(_))
     ));
     device.fail = false;
     assert_eq!(Catalog::load_from(&mut device).unwrap().relation_count(), 2);

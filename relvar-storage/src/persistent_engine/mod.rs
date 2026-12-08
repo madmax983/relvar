@@ -1,21 +1,26 @@
 //! Persistent storage engine implementation using heap files and catalog.
 
+use crate::collections::{HashMap, HashSet};
 use crate::mvcc::{
     DEFAULT_TXN_POOL_CAPACITY, DEFAULT_VERSION_BUFFER_CAPACITY, DEFAULT_VERSION_POOL_CAPACITY,
     TxnPool, VersionPool,
 };
+use crate::provider::{DefaultProvider, DeviceProvider, WAL_DEVICE};
 use crate::storage::StorageManager;
 use crate::sync::RwLock;
-use crate::wal::{TransactionId, TransactionIdGenerator, WalManager, WalRecord, recover};
+use crate::wal::{TransactionId, WalManager, WalRecord, recover};
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 use relvar_core::constraints::ConstraintCatalog;
 use relvar_core::storage_engine::{IsolationLevel, RelationMetadata, StorageEngine, StorageError};
 use relvar_core::types::RelationType;
 use relvar_core::values::{Relation, Tuple};
-use std::collections::{HashMap, HashSet};
+#[cfg(feature = "std")]
 use std::path::Path;
 
-mod lock;
-use lock::DirectoryLock;
+#[cfg(feature = "std")]
+pub(crate) mod lock;
 
 /// Per-transaction isolation bookkeeping.
 ///
@@ -124,13 +129,15 @@ impl core::fmt::Debug for PersistentSnapshot {
 ///
 /// engine.create_relation("EMPLOYEES", rel_type).unwrap();
 /// ```
-pub struct PersistentEngine {
-    /// Storage Manager for physical data handling.
-    storage_manager: RwLock<StorageManager>,
+pub struct PersistentEngine<P: DeviceProvider = DefaultProvider> {
     /// Write-Ahead Log manager.
-    wal: WalManager,
-    /// Transaction ID generator.
-    txn_id_gen: TransactionIdGenerator,
+    wal: WalManager<P::Device>,
+    /// The next transaction id to hand out.
+    ///
+    /// A plain value rather than an atomic generator: only `&mut self`
+    /// hands out ids, and targets without 64-bit atomics (Cortex-M) still
+    /// get a `Sync` engine.
+    next_txn_id: TransactionId,
     /// Active transaction table for MVCC.
     txn_pool: TxnPool,
     /// Set of committed transaction IDs for visibility checks.
@@ -140,13 +147,15 @@ pub struct PersistentEngine {
     /// Isolation bookkeeping for live transactions (read/write sets,
     /// commit order). Behind a lock because reads only have `&self`.
     txn_tracker: RwLock<TxnTracker>,
-    /// Exclusive lock on the database directory, held for the engine's
-    /// lifetime. Declared last so it is released only after every other
-    /// field (WAL, heap files) has been dropped.
-    _dir_lock: DirectoryLock,
+    /// Storage Manager for physical data handling. It owns the device
+    /// provider, which for a directory holds the exclusive directory lock
+    /// for the engine's lifetime. Declared last so the lock is released
+    /// only after every other field (WAL, heap files) has been dropped.
+    storage_manager: RwLock<StorageManager<P>>,
 }
 
-impl PersistentEngine {
+#[cfg(feature = "std")]
+impl PersistentEngine<crate::provider::DirectoryProvider> {
     /// Open or create a database at the specified path.
     ///
     /// If the database directory does not exist, it will be created along with
@@ -169,7 +178,7 @@ impl PersistentEngine {
     /// let dir = tempdir().unwrap();
     /// let opened = PersistentEngine::open(dir.path()).unwrap();
     /// ```
-    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, StorageError> {
+    pub fn open<A: AsRef<Path>>(path: A) -> Result<Self, StorageError> {
         Self::open_with_capacity(path, DEFAULT_TXN_POOL_CAPACITY)
     }
 
@@ -190,8 +199,8 @@ impl PersistentEngine {
     /// # Errors
     ///
     /// Yields an error if I/O operations fail.
-    pub fn open_with_capacity<P: AsRef<Path>>(
-        path: P,
+    pub fn open_with_capacity<A: AsRef<Path>>(
+        path: A,
         txn_pool_capacity: usize,
     ) -> Result<Self, StorageError> {
         Self::open_with_pool_capacities(
@@ -219,49 +228,86 @@ impl PersistentEngine {
     /// # Errors
     ///
     /// Yields an error if I/O operations fail.
-    pub fn open_with_pool_capacities<P: AsRef<Path>>(
-        path: P,
+    pub fn open_with_pool_capacities<A: AsRef<Path>>(
+        path: A,
         txn_pool_capacity: usize,
         version_pool_capacity: usize,
         version_buffer_capacity: usize,
     ) -> Result<Self, StorageError> {
-        let db_path = path.as_ref().to_path_buf();
-        let wal_path = db_path.join("wal.log");
+        let provider = crate::provider::DirectoryProvider::open(path)?;
+        PersistentEngine::open_on_with_pool_capacities(
+            provider,
+            txn_pool_capacity,
+            version_pool_capacity,
+            version_buffer_capacity,
+        )
+    }
+}
 
-        // Take exclusive ownership of the directory before touching any of
-        // its files. A failure below drops the lock again.
-        std::fs::create_dir_all(&db_path)
-            .map_err(|e| StorageError::Other(format!("Failed to create directory: {e}")))?;
-        let dir_lock = DirectoryLock::acquire(&db_path)?;
+impl<P: DeviceProvider> PersistentEngine<P> {
+    /// Opens or creates the database `provider` holds: its WAL, catalog and
+    /// heaps are the provider's devices (see [`crate::provider`]).
+    ///
+    /// # Errors
+    ///
+    /// Yields an error if a device fails or recovery fails.
+    ///
+    /// # Examples
+    /// ```
+    /// use relvar_storage::PersistentEngine;
+    /// use relvar_storage::provider::MemProvider;
+    /// let engine = PersistentEngine::open_on(MemProvider::new()).unwrap();
+    /// ```
+    pub fn open_on(provider: P) -> Result<Self, StorageError> {
+        Self::open_on_with_pool_capacities(
+            provider,
+            DEFAULT_TXN_POOL_CAPACITY,
+            DEFAULT_VERSION_POOL_CAPACITY,
+            DEFAULT_VERSION_BUFFER_CAPACITY,
+        )
+    }
 
-        // Initialize StorageManager (handles DB dir and catalog) with a
+    /// [`open_on`](Self::open_on) with bounded transaction and version
+    /// pools (see
+    /// [`open_with_pool_capacities`](PersistentEngine::open_with_pool_capacities)).
+    ///
+    /// # Errors
+    ///
+    /// Yields an error if a device fails or recovery fails.
+    pub fn open_on_with_pool_capacities(
+        mut provider: P,
+        txn_pool_capacity: usize,
+        version_pool_capacity: usize,
+        version_buffer_capacity: usize,
+    ) -> Result<Self, StorageError> {
+        let wal_device = provider.open_device(WAL_DEVICE)?;
+
+        // Initialize StorageManager (catalog and heaps) with a
         // caller-owned, fixed-capacity version pool.
         let version_pool = VersionPool::with_capacities(
             version_pool_capacity,
             version_buffer_capacity,
             txn_pool_capacity,
         );
-        let storage_manager = StorageManager::with_version_pool(&db_path, version_pool)?;
+        let storage_manager = StorageManager::with_version_pool(provider, version_pool)?;
 
-        let mut wal = Self::open_wal_manager(&wal_path)?;
-
+        // A blank device becomes an empty log.
+        let mut wal = WalManager::open_on(wal_device)
+            .map_err(|e| StorageError::Other(format!("WAL error: {e}")))?;
         // Perform crash recovery if needed
         let recovery_result =
             recover(&mut wal).map_err(|e| StorageError::Other(format!("Recovery error: {}", e)))?;
 
         // Create engine instance
         let mut engine = Self {
-            storage_manager: RwLock::new(storage_manager),
             wal,
             // Seed transaction ID generator with max ID from WAL + 1 to avoid reuse
-            txn_id_gen: TransactionIdGenerator::from_start(TransactionId::new(
-                recovery_result.max_txn_id.value() + 1,
-            )),
+            next_txn_id: TransactionId::new(recovery_result.max_txn_id.value() + 1),
             txn_pool: TxnPool::new(txn_pool_capacity),
             committed_txns: recovery_result.committed_txns, // Populate from recovery
             current_txn: None,
             txn_tracker: RwLock::new(TxnTracker::default()),
-            _dir_lock: dir_lock,
+            storage_manager: RwLock::new(storage_manager),
         };
 
         // Undo transactions the crash left in flight.
@@ -409,7 +455,7 @@ impl PersistentEngine {
                     TransactionId::new(0),
                     self.wal.current_lsn(),
                 )
-                .with_horizon(self.txn_id_gen.peek_next()),
+                .with_horizon(self.next_txn_id),
             )
         }
     }
@@ -442,7 +488,7 @@ impl PersistentEngine {
                 // transactions that begin after this read are invisible to it.
                 Ok(
                     crate::mvcc::TransactionSnapshot::new(txn_id, self.wal.current_lsn())
-                        .with_horizon(self.txn_id_gen.peek_next()),
+                        .with_horizon(self.next_txn_id),
                 )
             }
             IsolationLevel::RepeatableRead | IsolationLevel::Serializable => {
@@ -477,19 +523,9 @@ impl PersistentEngine {
         }
         Ok(())
     }
-
-    /// Open or create WAL manager.
-    fn open_wal_manager(wal_path: &Path) -> Result<WalManager, StorageError> {
-        if wal_path.exists() {
-            WalManager::open(wal_path).map_err(|e| StorageError::Other(format!("WAL error: {}", e)))
-        } else {
-            WalManager::create(wal_path)
-                .map_err(|e| StorageError::Other(format!("WAL error: {}", e)))
-        }
-    }
 }
 
-impl StorageEngine for PersistentEngine {
+impl<P: DeviceProvider> StorageEngine for PersistentEngine<P> {
     type Snapshot = PersistentSnapshot;
 
     fn create_relation(
@@ -594,12 +630,18 @@ impl StorageEngine for PersistentEngine {
         // ambient transaction stays live — it is only displaced, not ended —
         // and remains committable through its own snapshot handle. Use
         // `suspend_transaction` when the displacement must be explicit.
-        let txn_id = self.txn_id_gen.generate();
+        let txn_id = self.next_txn_id;
+        self.next_txn_id = TransactionId::new(
+            txn_id
+                .value()
+                .checked_add(1)
+                .ok_or_else(|| StorageError::Other("transaction id overflow".to_string()))?,
+        );
         let current_lsn = self.wal.current_lsn();
         // Visibility horizon: every transaction that has begun so far holds
         // an ID below this value, so versions created by transactions that
         // begin after this snapshot are invisible to it.
-        let horizon = self.txn_id_gen.peek_next();
+        let horizon = self.next_txn_id;
 
         // Claim the pool slot BEFORE writing the WAL record. If the pool is
         // exhausted we fail typed without leaving a logged begin behind; if
@@ -688,7 +730,7 @@ impl StorageEngine for PersistentEngine {
 }
 
 /// Serializable (first-committer-wins) validation and abort plumbing.
-impl PersistentEngine {
+impl<P: DeviceProvider> PersistentEngine<P> {
     /// Checks whether committing `txn_id` would violate serializability.
     ///
     /// Returns `Some(reason)` when a transaction that committed after this
@@ -1016,7 +1058,7 @@ impl PersistentEngine {
 }
 
 // MVCC methods (internal)
-impl PersistentEngine {
+impl<P: DeviceProvider> PersistentEngine<P> {
     /// Fails unless `txn_id` is a live transaction.
     ///
     /// Commit and rollback call this first: ending a transaction that
@@ -1314,7 +1356,7 @@ impl PersistentEngine {
 }
 
 /// Implicit-key enforcement (TTM RM Proscription 3).
-impl PersistentEngine {
+impl<P: DeviceProvider> PersistentEngine<P> {
     /// Classifies an insert of `tuple` into relvar `name` by a transaction
     /// with `snapshot`, from the versions of equal tuples on the heap.
     ///

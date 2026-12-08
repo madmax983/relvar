@@ -5,7 +5,7 @@
 //! storage code uses identically.
 
 #[cfg(feature = "std")]
-pub(crate) use std::collections::{HashMap, HashSet};
+pub(crate) use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 #[cfg(not(feature = "std"))]
-pub(crate) use hashbrown::{HashMap, HashSet};
+pub(crate) use hashbrown::{HashMap, HashSet, hash_map::Entry};

@@ -143,11 +143,9 @@
 #[cfg_attr(not(feature = "std"), macro_use)]
 extern crate alloc;
 
-// The engine and the storage manager still do file I/O directly, so they
-// need `std` for now (issue #1250 lifts them onto device traits). Without
-// `std` the crate provides the heap file, the WAL and the catalog over any
-// `BlockDevice`, plus MVCC.
-#[cfg(feature = "std")]
+// The engine runs over any `DeviceProvider` (issue #1250): with `std` the
+// default is a locked directory of files, without it memory or a board's own
+// devices.
 pub mod persistent_engine;
 pub mod storage;
 
@@ -155,6 +153,9 @@ pub mod storage;
 // BlockDevice trait over OS files. Replaces the old PageFile.
 #[cfg(feature = "std")]
 mod device;
+
+// Named block devices for the engine (WAL, catalog, heaps).
+pub mod provider;
 
 // HashMap/HashSet: std's with `std`, hashbrown's without.
 pub(crate) mod collections;
@@ -170,7 +171,6 @@ pub(crate) mod mvcc;
 
 #[cfg(feature = "std")]
 pub use device::FileBlockDevice;
-#[cfg(feature = "std")]
 pub use persistent_engine::PersistentEngine;
 
 // Re-export key storage types
