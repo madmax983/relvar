@@ -510,8 +510,8 @@ impl StorageEngine for PersistentEngine {
             .drop_relation(name)
     }
 
-    /// Stores the constraint catalog in `catalog.json`, next to the relation
-    /// metadata, with the catalog's atomic write-rename-sync protocol.
+    /// Stores the constraint catalog in the catalog (`catalog.db`), next to
+    /// the relation metadata, with the catalog's atomic save.
     fn store_constraints(&mut self, catalog: &ConstraintCatalog) -> Result<(), StorageError> {
         self.storage_manager
             .write()
@@ -519,7 +519,7 @@ impl StorageEngine for PersistentEngine {
             .store_constraints(catalog.clone())
     }
 
-    /// Returns the constraints read from `catalog.json` when the engine was
+    /// Returns the constraints read from the catalog when the engine was
     /// opened (or stored since); `None` if there are none.
     fn load_constraints(&self) -> Option<ConstraintCatalog> {
         let manager = self

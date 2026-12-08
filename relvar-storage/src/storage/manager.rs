@@ -19,6 +19,10 @@ use relvar_storage_core::slotted::TupleId;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+/// The catalog's file in the database directory: a block device holding
+/// the catalog's JSON (see [`Catalog::save_to`]).
+pub const CATALOG_FILE: &str = "catalog.db";
+
 /// A tuple version visible to some snapshot, with its internal address.
 ///
 /// Storage-internal (TTM Proscription 6): produced and consumed only by
@@ -77,7 +81,7 @@ impl StorageManager {
                 .map_err(|e| StorageError::Other(format!("Failed to create directory: {}", e)))?;
         }
 
-        let catalog_path = db_path.join("catalog.json");
+        let catalog_path = db_path.join(CATALOG_FILE);
 
         let catalog = if catalog_path.exists() {
             Catalog::load(&catalog_path).map_err(Self::convert_catalog_error)?
@@ -107,6 +111,8 @@ impl StorageManager {
             CatalogError::Io(io_err) => {
                 StorageError::Other(format!("Catalog I/O error: {}", io_err))
             }
+            CatalogError::Device(e) => StorageError::Other(format!("Catalog device error: {e}")),
+            CatalogError::Corrupted(e) => StorageError::Other(format!("Catalog is corrupted: {e}")),
             CatalogError::Serialization(s) => {
                 StorageError::Other(format!("Catalog serialization error: {}", s))
             }
@@ -168,8 +174,9 @@ impl StorageManager {
             return Err(StorageError::RelationAlreadyExists(name.to_string()));
         }
 
-        // Create heap file path
-        let heap_file_path = self.db_path.join(format!("{}.heap", name));
+        // The heap file's name, relative to the database directory.
+        let heap_file_name = format!("{name}.heap");
+        let heap_file_path = self.db_path.join(&heap_file_name);
 
         // Create the heap file
         let heap_file = HeapFile::create(&heap_file_path, relation_type.clone())
@@ -177,7 +184,7 @@ impl StorageManager {
 
         // Add to catalog
         self.catalog
-            .create_relation(name.to_string(), relation_type, heap_file_path.clone())
+            .create_relation(name.to_string(), relation_type, heap_file_name)
             .map_err(Self::convert_catalog_error)?;
 
         // Save catalog
@@ -235,8 +242,9 @@ impl StorageManager {
         self.heap_files.remove(name);
 
         // Delete heap file
-        if Path::new(&metadata.heap_file_path).exists() {
-            std::fs::remove_file(&metadata.heap_file_path)
+        let heap_file_path = self.db_path.join(&metadata.heap_file);
+        if heap_file_path.exists() {
+            std::fs::remove_file(&heap_file_path)
                 .map_err(|e| StorageError::Other(format!("Failed to delete heap file: {}", e)))?;
         }
 
@@ -272,6 +280,7 @@ impl StorageManager {
     /// than `&mut self`) so callers can hold disjoint borrows of the version
     /// pool alongside the returned heap file.
     fn get_or_open_heap_file<'a>(
+        db_path: &Path,
         catalog: &Catalog,
         heap_files: &'a mut HashMap<String, HeapFile<FileBlockDevice>>,
         name: &str,
@@ -291,9 +300,11 @@ impl StorageManager {
                     .get_relation(name)
                     .map_err(Self::convert_catalog_error)?;
 
-                let heap_file =
-                    HeapFile::open(&metadata.heap_file_path, metadata.relation_type.clone())
-                        .map_err(Self::convert_heap_error)?;
+                let heap_file = HeapFile::open(
+                    db_path.join(&metadata.heap_file),
+                    metadata.relation_type.clone(),
+                )
+                .map_err(Self::convert_heap_error)?;
 
                 Ok(entry.insert(heap_file))
             }
@@ -319,7 +330,8 @@ impl StorageManager {
 
         // Get or open heap file. The heap-file cache and the version pool are
         // disjoint fields, so both borrows can be live at once.
-        let heap_file = Self::get_or_open_heap_file(&self.catalog, &mut self.heap_files, name)?;
+        let heap_file =
+            Self::get_or_open_heap_file(&self.db_path, &self.catalog, &mut self.heap_files, name)?;
         let version_pool = &mut self.version_pool;
 
         // Scan with visibility filtering
@@ -339,7 +351,8 @@ impl StorageManager {
         tuple: Tuple,
         txn_id: TransactionId,
     ) -> Result<(), StorageError> {
-        let heap_file = Self::get_or_open_heap_file(&self.catalog, &mut self.heap_files, name)?;
+        let heap_file =
+            Self::get_or_open_heap_file(&self.db_path, &self.catalog, &mut self.heap_files, name)?;
         let version_pool = &mut self.version_pool;
         heap_file
             .insert_tuple_versioned(&tuple, txn_id, version_pool)
@@ -358,7 +371,8 @@ impl StorageManager {
         tuple: &Tuple,
         txn_id: TransactionId,
     ) -> Result<TupleId, StorageError> {
-        let heap_file = Self::get_or_open_heap_file(&self.catalog, &mut self.heap_files, name)?;
+        let heap_file =
+            Self::get_or_open_heap_file(&self.db_path, &self.catalog, &mut self.heap_files, name)?;
         heap_file
             .insert_tuple_versioned(tuple, txn_id, &mut self.version_pool)
             .map_err(Self::convert_heap_error)
@@ -383,7 +397,8 @@ impl StorageManager {
         name: &str,
         tuple: &Tuple,
     ) -> Result<Vec<crate::mvcc::VersionMetadata>, StorageError> {
-        let heap_file = Self::get_or_open_heap_file(&self.catalog, &mut self.heap_files, name)?;
+        let heap_file =
+            Self::get_or_open_heap_file(&self.db_path, &self.catalog, &mut self.heap_files, name)?;
         heap_file
             .versions_of(tuple, &mut self.version_pool)
             .map_err(Self::convert_heap_error)
@@ -408,7 +423,7 @@ impl StorageManager {
         &mut self,
         name: &str,
     ) -> Result<&mut HeapFile<FileBlockDevice>, StorageError> {
-        Self::get_or_open_heap_file(&self.catalog, &mut self.heap_files, name)
+        Self::get_or_open_heap_file(&self.db_path, &self.catalog, &mut self.heap_files, name)
     }
 
     /// Lists the versions of `name` visible to `snapshot`, each with its
@@ -424,7 +439,8 @@ impl StorageManager {
         pool: &TxnPool,
         committed_txns: &HashSet<TransactionId>,
     ) -> Result<Vec<VisibleVersion>, StorageError> {
-        let heap_file = Self::get_or_open_heap_file(&self.catalog, &mut self.heap_files, name)?;
+        let heap_file =
+            Self::get_or_open_heap_file(&self.db_path, &self.catalog, &mut self.heap_files, name)?;
         let mut versions = Vec::new();
         heap_file
             .for_each_visible_version(
@@ -455,7 +471,8 @@ impl StorageManager {
         tuple_id: TupleId,
         txn_id: TransactionId,
     ) -> Result<Option<TransactionId>, StorageError> {
-        let heap_file = Self::get_or_open_heap_file(&self.catalog, &mut self.heap_files, name)?;
+        let heap_file =
+            Self::get_or_open_heap_file(&self.db_path, &self.catalog, &mut self.heap_files, name)?;
         heap_file
             .mark_version_deleted(tuple_id, txn_id, &mut self.version_pool)
             .map_err(Self::convert_heap_error)
@@ -469,7 +486,8 @@ impl StorageManager {
         tuple_id: TupleId,
         previous: Option<TransactionId>,
     ) -> Result<(), StorageError> {
-        let heap_file = Self::get_or_open_heap_file(&self.catalog, &mut self.heap_files, name)?;
+        let heap_file =
+            Self::get_or_open_heap_file(&self.db_path, &self.catalog, &mut self.heap_files, name)?;
         heap_file
             .restore_version_xmax(tuple_id, previous, &mut self.version_pool)
             .map_err(Self::convert_heap_error)
@@ -489,8 +507,12 @@ impl StorageManager {
     ) -> Result<usize, StorageError> {
         let mut changed = 0;
         for name in self.catalog.list_relations() {
-            let heap_file =
-                Self::get_or_open_heap_file(&self.catalog, &mut self.heap_files, &name)?;
+            let heap_file = Self::get_or_open_heap_file(
+                &self.db_path,
+                &self.catalog,
+                &mut self.heap_files,
+                &name,
+            )?;
             changed += heap_file
                 .undo_uncommitted_versions(committed, &mut self.version_pool)
                 .map_err(Self::convert_heap_error)?;

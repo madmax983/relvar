@@ -9,7 +9,8 @@
 //! For each relation, the catalog stores:
 //! - **Name** - The unique identifier for the relation
 //! - **RelationType** - The heading (attribute names and types)
-//! - **Heap file path** - Location of the data file on disk
+//! - **Heap file** - The name of the relation's heap file, relative to the
+//!   database (the engine maps it to a block device: a file on a host)
 //!
 //! It also stores the database's constraints as a [`ConstraintCatalog`]: a
 //! database contains its constraints (TTM RM Prescription 16). On disk the
@@ -20,12 +21,19 @@
 //! those written before database-wide constraints were persisted have no
 //! `database_constraints`; both load, with the missing constraints empty.
 //!
+//! # Persistence
+//!
+//! The catalog is a JSON document ([`Catalog::to_json`]). It is saved as
+//! one blob on its own [`BlockDevice`], replaced atomically
+//! ([`relvar_storage_core::blob`]): a crash during a save leaves the old
+//! catalog or the new one. On a host that device is the `catalog.db` file
+//! ([`Catalog::load`] and [`Catalog::save`]).
+//!
 //! # Example
 //!
 //! ```no_run
 //! use relvar_storage::storage::Catalog;
 //! use relvar_core::types::{RelationType, TupleType, ScalarType};
-//! use std::path::PathBuf;
 //!
 //! let mut catalog = Catalog::new();
 //!
@@ -39,7 +47,7 @@
 //! catalog.create_relation(
 //!     "employees".to_string(),
 //!     rel_type.clone(),
-//!     PathBuf::from("employees.heap"),
+//!     "employees.heap".to_string(),
 //! ).unwrap();
 //!
 //! // Look up relation metadata
@@ -47,23 +55,35 @@
 //! assert_eq!(metadata.relation_type, rel_type);
 //! ```
 
+use crate::collections::HashMap;
+use alloc::collections::BTreeMap;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 use relvar_core::constraints::{ConstraintCatalog, DatabaseConstraints, RelvarConstraints};
 use relvar_core::types::RelationType;
+use relvar_storage_core::blob::{BlobError, read_blob, write_blob};
+use relvar_storage_core::device::BlockDevice;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::collections::HashMap;
-use std::ffi::OsString;
-use std::fs::{File, OpenOptions};
-use std::io::{BufReader, Read, Write};
-use std::path::{Path, PathBuf};
+#[cfg(feature = "std")]
+use std::path::Path;
 use thiserror::Error;
 
 /// Errors that can occur during catalog operations.
 #[derive(Debug, Error)]
 pub enum CatalogError {
-    /// An I/O error occurred while reading or writing the catalog.
+    /// An I/O error occurred while reading or writing the catalog file.
+    #[cfg(feature = "std")]
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
+
+    /// The catalog's block device failed.
+    #[error("Device error: {0}")]
+    Device(String),
+
+    /// The stored catalog is damaged: no valid superblock, or the JSON does
+    /// not match its CRC.
+    #[error("Catalog is corrupted: {0}")]
+    Corrupted(String),
 
     /// Serialization or deserialization of the catalog failed.
     #[error("Serialization error: {0}")]
@@ -102,7 +122,27 @@ pub enum CatalogError {
     },
 }
 
-const MAX_CATALOG_SIZE: u64 = 10 * 1024 * 1024; // 10 MB
+impl From<core::convert::Infallible> for CatalogError {
+    fn from(never: core::convert::Infallible) -> Self {
+        match never {}
+    }
+}
+
+impl<E: core::fmt::Debug> From<BlobError<E>> for CatalogError
+where
+    CatalogError: From<E>,
+{
+    fn from(error: BlobError<E>) -> Self {
+        match error {
+            BlobError::Device(error) => Self::from(error),
+            BlobError::Corrupted(why) => Self::Corrupted(why.to_string()),
+            BlobError::TooLarge { .. } => Self::Serialization("Catalog file too large".to_string()),
+        }
+    }
+}
+
+/// Largest catalog a load accepts (10 MB).
+const MAX_CATALOG_SIZE: u64 = 10 * 1024 * 1024;
 
 /// Metadata for a stored relation (relvar).
 ///
@@ -112,13 +152,15 @@ const MAX_CATALOG_SIZE: u64 = 10 * 1024 * 1024; // 10 MB
 /// # Fields
 ///
 /// - `relation_type` - The type (heading) defining attribute names and types
-/// - `heap_file_path` - Path to the heap file containing the relation's tuples
+/// - `heap_file` - Name of the heap file containing the relation's tuples
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RelationMetadata {
     /// The relation's type (heading).
     pub relation_type: RelationType,
-    /// Path to the heap file storing the relation's data.
-    pub heap_file_path: PathBuf,
+    /// Name of the heap file storing the relation's data, relative to the
+    /// database. The engine maps it to a block device (a file in the
+    /// database directory on a host), so the database can move.
+    pub heap_file: String,
 }
 
 /// The system catalog storing metadata for all relations in the database.
@@ -128,15 +170,14 @@ pub struct RelationMetadata {
 ///
 /// # Persistence
 ///
-/// The catalog can be saved to and loaded from a JSON file for persistence
-/// across database restarts.
+/// The catalog is saved as JSON on a block device and loaded from it across
+/// database restarts (see the module docs).
 ///
 /// # Examples
 ///
 /// ```no_run
 /// use relvar_storage::storage::Catalog;
 /// use relvar_core::types::{RelationType, TupleType, ScalarType};
-/// use std::path::PathBuf;
 ///
 /// // Create and populate catalog
 /// let mut catalog = Catalog::new();
@@ -150,14 +191,14 @@ pub struct RelationMetadata {
 /// catalog.create_relation(
 ///     "employees".to_string(),
 ///     emp_type,
-///     PathBuf::from("data/employees.heap"),
+///     "employees.heap".to_string(),
 /// ).unwrap();
 ///
 /// // Save to disk
-/// catalog.save("catalog.json").unwrap();
+/// catalog.save("catalog.db").unwrap();
 ///
 /// // Later: load from disk
-/// let loaded = Catalog::load("catalog.json").unwrap();
+/// let loaded = Catalog::load("catalog.db").unwrap();
 /// assert!(loaded.relation_exists("employees"));
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -231,56 +272,21 @@ impl Catalog {
         }
     }
 
-    /// Loads a catalog from a JSON file.
+    /// Parses a catalog from its JSON form.
     ///
-    /// If the file is empty, returns an empty catalog.
+    /// Empty input is an empty catalog.
     ///
     /// # Errors
     ///
-    /// Returns [`CatalogError::Io`] if the file cannot be read.
     /// Returns [`CatalogError::Serialization`] if the JSON is invalid.
     /// Returns [`CatalogError::ConstraintOnUnknownRelation`] if a stored
     /// constraint names a relation the catalog does not contain.
-    ///
-    /// # Examples
-    /// ```
-    /// use relvar_storage::storage::Catalog;
-    /// use tempfile::tempdir;
-    /// let dir = tempdir().unwrap();
-    /// let path = dir.path().join("catalog.json");
-    /// let catalog = Catalog::new();
-    /// catalog.save(&path).unwrap();
-    /// let loaded = Catalog::load(&path).unwrap();
-    /// assert_eq!(loaded.relation_count(), 0);
-    /// ```
-    pub fn load<P: AsRef<Path>>(path: P) -> Result<Self, CatalogError> {
-        Self::load_with_limit(path, MAX_CATALOG_SIZE)
-    }
-
-    fn load_with_limit<P: AsRef<Path>>(path: P, limit: u64) -> Result<Self, CatalogError> {
-        let file = File::open(path)?;
-        let len = file.metadata()?.len();
-
-        if len > limit {
-            return Err(CatalogError::Serialization(
-                "Catalog file too large".to_string(),
-            ));
-        }
-
-        if len == 0 {
+    pub fn from_json(bytes: &[u8]) -> Result<Self, CatalogError> {
+        if bytes.is_empty() {
             return Ok(Self::new());
         }
-
-        let reader = BufReader::new(file);
-        let mut capped_reader = reader.take(limit);
-        let catalog: Self = serde_json::from_reader(&mut capped_reader)
+        let catalog: Self = serde_json::from_slice(bytes)
             .map_err(|e| CatalogError::Serialization(e.to_string()))?;
-
-        if capped_reader.limit() == 0 {
-            return Err(CatalogError::Serialization(
-                "Catalog file too large".to_string(),
-            ));
-        }
 
         // Constraints must not outlive (or predate) their relations.
         if let Some(unknown) = catalog
@@ -296,17 +302,98 @@ impl Catalog {
         Ok(catalog)
     }
 
-    /// Saves the catalog to a JSON file.
+    /// The catalog's JSON form (pretty-printed, so a dump of the device is
+    /// readable).
     ///
-    /// The file is written in pretty-printed JSON format for readability.
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::Serialization`] if serialization fails.
+    pub fn to_json(&self) -> Result<Vec<u8>, CatalogError> {
+        serde_json::to_vec_pretty(self).map_err(|e| CatalogError::Serialization(e.to_string()))
+    }
+
+    /// Loads the catalog saved on `device`.
+    ///
+    /// A device that never held a catalog (blank, or a first save that tore
+    /// before it was durable) gives an empty catalog.
+    ///
+    /// # Errors
+    ///
+    /// Returns the device's error if it fails, [`CatalogError::Corrupted`]
+    /// if the stored catalog is damaged, and otherwise what
+    /// [`from_json`](Self::from_json) returns.
+    pub fn load_from<D: BlockDevice>(device: &mut D) -> Result<Self, CatalogError>
+    where
+        CatalogError: From<D::Error>,
+    {
+        Self::load_from_with_limit(device, MAX_CATALOG_SIZE)
+    }
+
+    fn load_from_with_limit<D: BlockDevice>(
+        device: &mut D,
+        limit: u64,
+    ) -> Result<Self, CatalogError>
+    where
+        CatalogError: From<D::Error>,
+    {
+        match read_blob(device, limit)? {
+            Some(bytes) => Self::from_json(&bytes),
+            None => Ok(Self::new()),
+        }
+    }
+
+    /// Saves the catalog to `device`, durably and atomically.
     ///
     /// # Durability
     ///
-    /// The save is atomic: the catalog is written to a temporary file next
-    /// to `path`, flushed to stable storage, renamed over `path`, and (on
-    /// Unix) the containing directory is synced so the rename itself is
-    /// durable. A crash at any point leaves either the previous catalog or
-    /// the new one, never a truncated or partially written file.
+    /// The JSON is written to pages the current catalog does not use and
+    /// synced, then a new superblock pointing at it is written and synced
+    /// ([`relvar_storage_core::blob`]). A crash at any point leaves either
+    /// the previous catalog or the new one.
+    ///
+    /// # Errors
+    ///
+    /// Returns the device's error if a write or sync fails (the previous
+    /// catalog is then kept), and [`CatalogError::Serialization`] if
+    /// serialization fails.
+    pub fn save_to<D: BlockDevice>(&self, device: &mut D) -> Result<(), CatalogError>
+    where
+        CatalogError: From<D::Error>,
+    {
+        let json = self.to_json()?;
+        write_blob(device, &json)?;
+        Ok(())
+    }
+
+    /// Loads the catalog from the file at `path` (a block device file, see
+    /// [`save`](Self::save)).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogError::Io`] if the file does not exist or cannot be
+    /// read, and otherwise what [`load_from`](Self::load_from) returns.
+    ///
+    /// # Examples
+    /// ```
+    /// use relvar_storage::storage::Catalog;
+    /// use tempfile::tempdir;
+    /// let dir = tempdir().unwrap();
+    /// let path = dir.path().join("catalog.db");
+    /// let catalog = Catalog::new();
+    /// catalog.save(&path).unwrap();
+    /// let loaded = Catalog::load(&path).unwrap();
+    /// assert_eq!(loaded.relation_count(), 0);
+    /// ```
+    #[cfg(feature = "std")]
+    pub fn load<P: AsRef<Path>>(path: P) -> Result<Self, CatalogError> {
+        // `FileBlockDevice::open` creates a missing file; a catalog that is
+        // not there must not silently become an empty one.
+        std::fs::metadata(path.as_ref())?;
+        Self::load_from(&mut crate::device::FileBlockDevice::open(path)?)
+    }
+
+    /// Saves the catalog to the file at `path`, creating it if needed (see
+    /// [`save_to`](Self::save_to)).
     ///
     /// # Errors
     ///
@@ -318,70 +405,14 @@ impl Catalog {
     /// use relvar_storage::storage::Catalog;
     /// use tempfile::tempdir;
     /// let dir = tempdir().unwrap();
-    /// let path = dir.path().join("catalog.json");
+    /// let path = dir.path().join("catalog.db");
     /// let catalog = Catalog::new();
     /// catalog.save(&path).unwrap();
     /// assert!(path.exists());
     /// ```
+    #[cfg(feature = "std")]
     pub fn save<P: AsRef<Path>>(&self, path: P) -> Result<(), CatalogError> {
-        let path = path.as_ref();
-        let temp_path = Self::temp_path(path);
-
-        let result = self.write_synced(&temp_path).and_then(|()| {
-            std::fs::rename(&temp_path, path)?;
-            Self::sync_parent_dir(path)
-        });
-        if result.is_err() {
-            // Best effort: never leave a stray temporary file behind. The
-            // original error is the one worth reporting.
-            let _ = std::fs::remove_file(&temp_path);
-        }
-        result
-    }
-
-    /// The temporary file a save writes before renaming it over `path`.
-    fn temp_path(path: &Path) -> PathBuf {
-        let mut name = path
-            .file_name()
-            .map_or_else(|| OsString::from("catalog"), OsString::from);
-        name.push(".tmp");
-        path.with_file_name(name)
-    }
-
-    /// Writes the catalog to `path` (replacing it) and syncs it to disk.
-    fn write_synced(&self, path: &Path) -> Result<(), CatalogError> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(path)?;
-        {
-            let mut writer = std::io::BufWriter::new(&mut file);
-            serde_json::to_writer_pretty(&mut writer, self)
-                .map_err(|e| CatalogError::Serialization(e.to_string()))?;
-            writer.flush()?;
-        }
-        file.sync_all()?;
-        Ok(())
-    }
-
-    /// Makes a rename into `path`'s directory durable (Unix only: other
-    /// platforms cannot open a directory for syncing).
-    #[cfg(unix)]
-    fn sync_parent_dir(path: &Path) -> Result<(), CatalogError> {
-        let parent = match path.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent,
-            _ => Path::new("."),
-        };
-        File::open(parent)?.sync_all()?;
-        Ok(())
-    }
-
-    /// Makes a rename into `path`'s directory durable (Unix only: other
-    /// platforms cannot open a directory for syncing).
-    #[cfg(not(unix))]
-    fn sync_parent_dir(_path: &Path) -> Result<(), CatalogError> {
-        Ok(())
+        self.save_to(&mut crate::device::FileBlockDevice::open(path)?)
     }
 
     /// The database's stored declarative constraints.
@@ -425,7 +456,8 @@ impl Catalog {
     ///
     /// * `name` - Unique name for the relation
     /// * `relation_type` - The relation's type (heading)
-    /// * `heap_file_path` - Path where the relation's data will be stored
+    /// * `heap_file` - Name of the heap file that will hold the relation's
+    ///   data, relative to the database
     ///
     /// # Errors
     ///
@@ -435,7 +467,7 @@ impl Catalog {
         &mut self,
         name: String,
         relation_type: RelationType,
-        heap_file_path: PathBuf,
+        heap_file: String,
     ) -> Result<(), CatalogError> {
         if self.relations.contains_key(&name) {
             return Err(CatalogError::RelationExists(name));
@@ -443,7 +475,7 @@ impl Catalog {
 
         let metadata = RelationMetadata {
             relation_type,
-            heap_file_path,
+            heap_file,
         };
 
         self.relations.insert(name, metadata);
@@ -461,12 +493,11 @@ impl Catalog {
     /// ```
     /// use relvar_storage::storage::Catalog;
     /// use relvar_core::types::{RelationType, TupleType};
-    /// use std::path::PathBuf;
     /// let mut catalog = Catalog::new();
     /// let rel_type = RelationType::new(TupleType::new());
-    /// catalog.create_relation("my_table".to_string(), rel_type, PathBuf::from("my_table.heap")).unwrap();
+    /// catalog.create_relation("my_table".to_string(), rel_type, "my_table.heap".to_string()).unwrap();
     /// let meta = catalog.get_relation("my_table").unwrap();
-    /// assert_eq!(meta.heap_file_path, PathBuf::from("my_table.heap"));
+    /// assert_eq!(meta.heap_file, "my_table.heap");
     /// ```
     pub fn get_relation(&self, name: &str) -> Result<&RelationMetadata, CatalogError> {
         self.relations
@@ -490,7 +521,7 @@ impl Catalog {
     ///
     /// This only removes the catalog entry; it does not delete the data file.
     /// The constraints declared on the relation are removed with it, so the
-    /// next [`save`](Self::save) cannot record constraints for a relation
+    /// next [`save_to`](Self::save_to) cannot record constraints for a relation
     /// that no longer exists.
     ///
     /// # Returns
@@ -570,437 +601,4 @@ impl Default for Catalog {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use relvar_core::types::{ScalarType, TupleType};
-    use tempfile::NamedTempFile;
-
-    fn create_test_relation_type() -> RelationType {
-        let heading = TupleType::new()
-            .with_attribute("id".to_string(), ScalarType::Int)
-            .with_attribute("name".to_string(), ScalarType::String);
-        RelationType::new(heading)
-    }
-
-    #[test]
-    fn test_catalog_create_relation() {
-        let mut catalog = Catalog::new();
-        let rel_type = create_test_relation_type();
-
-        catalog
-            .create_relation(
-                "employees".to_string(),
-                rel_type,
-                PathBuf::from("employees.heap"),
-            )
-            .unwrap();
-
-        assert!(catalog.relation_exists("employees"));
-        assert_eq!(catalog.relation_count(), 1);
-    }
-
-    #[test]
-    fn test_catalog_get_relation() {
-        let mut catalog = Catalog::new();
-        let rel_type = create_test_relation_type();
-
-        catalog
-            .create_relation(
-                "employees".to_string(),
-                rel_type.clone(),
-                PathBuf::from("employees.heap"),
-            )
-            .unwrap();
-
-        let metadata = catalog.get_relation("employees").unwrap();
-        assert_eq!(metadata.relation_type, rel_type);
-    }
-
-    #[test]
-    fn test_catalog_relation_exists() {
-        let mut catalog = Catalog::new();
-        let rel_type = create_test_relation_type();
-
-        assert!(!catalog.relation_exists("employees"));
-
-        catalog
-            .create_relation(
-                "employees".to_string(),
-                rel_type,
-                PathBuf::from("employees.heap"),
-            )
-            .unwrap();
-
-        assert!(catalog.relation_exists("employees"));
-    }
-
-    #[test]
-    fn test_catalog_duplicate_relation() {
-        let mut catalog = Catalog::new();
-        let rel_type = create_test_relation_type();
-
-        catalog
-            .create_relation(
-                "employees".to_string(),
-                rel_type.clone(),
-                PathBuf::from("employees.heap"),
-            )
-            .unwrap();
-
-        let result = catalog.create_relation(
-            "employees".to_string(),
-            rel_type,
-            PathBuf::from("employees2.heap"),
-        );
-
-        assert!(result.is_err());
-        assert!(matches!(
-            result.unwrap_err(),
-            CatalogError::RelationExists(_)
-        ));
-    }
-
-    #[test]
-    fn test_catalog_drop_relation() {
-        let mut catalog = Catalog::new();
-        let rel_type = create_test_relation_type();
-
-        catalog
-            .create_relation(
-                "employees".to_string(),
-                rel_type,
-                PathBuf::from("employees.heap"),
-            )
-            .unwrap();
-
-        assert_eq!(catalog.relation_count(), 1);
-
-        catalog.drop_relation("employees").unwrap();
-
-        assert_eq!(catalog.relation_count(), 0);
-        assert!(!catalog.relation_exists("employees"));
-    }
-
-    #[test]
-    fn test_catalog_list_relations() {
-        let mut catalog = Catalog::new();
-        let rel_type = create_test_relation_type();
-
-        catalog
-            .create_relation(
-                "employees".to_string(),
-                rel_type.clone(),
-                PathBuf::from("employees.heap"),
-            )
-            .unwrap();
-
-        catalog
-            .create_relation(
-                "departments".to_string(),
-                rel_type,
-                PathBuf::from("departments.heap"),
-            )
-            .unwrap();
-
-        let mut relations = catalog.list_relations();
-        relations.sort();
-
-        assert_eq!(relations, vec!["departments", "employees"]);
-    }
-
-    #[test]
-    fn test_catalog_save_and_load() {
-        let temp_file = NamedTempFile::new().unwrap();
-        let path = temp_file.path();
-
-        let rel_type = create_test_relation_type();
-
-        // Create and save catalog
-        {
-            let mut catalog = Catalog::new();
-            catalog
-                .create_relation(
-                    "employees".to_string(),
-                    rel_type.clone(),
-                    PathBuf::from("employees.heap"),
-                )
-                .unwrap();
-
-            catalog
-                .create_relation(
-                    "departments".to_string(),
-                    rel_type.clone(),
-                    PathBuf::from("departments.heap"),
-                )
-                .unwrap();
-
-            catalog.save(path).unwrap();
-        }
-
-        // Load catalog
-        {
-            let catalog = Catalog::load(path).unwrap();
-            assert_eq!(catalog.relation_count(), 2);
-            assert!(catalog.relation_exists("employees"));
-            assert!(catalog.relation_exists("departments"));
-        }
-    }
-
-    #[test]
-    fn test_catalog_load_empty_file() {
-        let temp_file = NamedTempFile::new().unwrap();
-        let path = temp_file.path();
-
-        // Create empty file
-        File::create(path).unwrap();
-
-        let catalog = Catalog::load(path).unwrap();
-        assert_eq!(catalog.relation_count(), 0);
-    }
-
-    #[test]
-    fn test_catalog_get_nonexistent_relation() {
-        let catalog = Catalog::new();
-        let result = catalog.get_relation("nonexistent");
-
-        assert!(result.is_err());
-        assert!(matches!(
-            result.unwrap_err(),
-            CatalogError::RelationNotFound(_)
-        ));
-    }
-
-    fn constrained_catalog() -> Catalog {
-        use relvar_core::constraints::{
-            ForeignKey, ForeignKeyConstraints, KeyConstraints, PrimaryKey,
-        };
-        let mut catalog = Catalog::new();
-        for name in ["parents", "children"] {
-            catalog
-                .create_relation(
-                    name.to_string(),
-                    create_test_relation_type(),
-                    PathBuf::from(format!("{name}.heap")),
-                )
-                .unwrap();
-        }
-        let mut constraints = ConstraintCatalog::new();
-        constraints.relvar_mut("parents").keys = Some(
-            KeyConstraints::new().with_primary_key(PrimaryKey::new(vec!["id".into()]).unwrap()),
-        );
-        constraints.relvar_mut("children").foreign_keys =
-            Some(ForeignKeyConstraints::new().with_foreign_key(
-                ForeignKey::new(vec!["id".into()], "parents".into(), vec!["id".into()]).unwrap(),
-            ));
-        catalog.set_constraints(constraints).unwrap();
-        catalog
-    }
-
-    #[test]
-    fn test_catalog_constraints_round_trip() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("catalog.json");
-        constrained_catalog().save(&path).unwrap();
-
-        let loaded = Catalog::load(&path).unwrap();
-        let parents = loaded.constraints().relvar("parents").unwrap();
-        assert!(parents.keys.as_ref().unwrap().primary_key().is_some());
-        assert!(
-            loaded
-                .constraints()
-                .relvar("children")
-                .unwrap()
-                .foreign_keys
-                .is_some()
-        );
-    }
-
-    #[test]
-    fn test_catalog_save_leaves_no_temporary_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("catalog.json");
-        constrained_catalog().save(&path).unwrap();
-        Catalog::new().save(&path).unwrap();
-
-        let names: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        assert_eq!(names, vec![std::ffi::OsString::from("catalog.json")]);
-        assert_eq!(Catalog::load(&path).unwrap().relation_count(), 0);
-    }
-
-    #[test]
-    fn test_catalog_save_failure_keeps_previous_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("catalog.json");
-        constrained_catalog().save(&path).unwrap();
-        // A directory where the temporary file must go makes the write fail.
-        std::fs::create_dir(dir.path().join("catalog.json.tmp")).unwrap();
-
-        assert!(Catalog::new().save(&path).is_err());
-        assert_eq!(Catalog::load(&path).unwrap().relation_count(), 2);
-    }
-
-    #[test]
-    fn test_catalog_without_constraints_field_loads() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("catalog.json");
-        std::fs::write(&path, r#"{"relations":{}}"#).unwrap();
-
-        let loaded = Catalog::load(&path).unwrap();
-        assert!(loaded.constraints().is_empty());
-    }
-
-    #[test]
-    fn test_catalog_rejects_constraints_on_unknown_relation() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("catalog.json");
-        let mut catalog = constrained_catalog();
-        // Forge a catalog whose constraints outlive a relation.
-        catalog.relations.remove("parents");
-        std::fs::write(&path, serde_json::to_string(&catalog).unwrap()).unwrap();
-
-        assert!(matches!(
-            Catalog::load(&path),
-            Err(CatalogError::ConstraintOnUnknownRelation(name)) if name == "parents"
-        ));
-        assert!(matches!(
-            Catalog::new().set_constraints(constrained_catalog().constraints().clone()),
-            Err(CatalogError::ConstraintOnUnknownRelation(_))
-        ));
-    }
-
-    #[test]
-    fn test_catalog_drop_relation_removes_its_constraints() {
-        let mut catalog = constrained_catalog();
-        catalog.drop_relation("children").unwrap();
-
-        assert!(catalog.constraints().relvar("children").is_none());
-        assert!(catalog.constraints().relvar("parents").is_some());
-    }
-
-    #[test]
-    fn test_catalog_drop_referenced_relation_is_rejected() {
-        let mut catalog = constrained_catalog();
-
-        assert!(matches!(
-            catalog.drop_relation("parents"),
-            Err(CatalogError::RelationReferenced { relation, referencing })
-                if relation == "parents" && referencing == "children"
-        ));
-        assert!(catalog.relation_exists("parents"));
-    }
-
-    fn assertion_catalog() -> Catalog {
-        use relvar_core::constraints::{AssertionCondition, DeclarativeAssertion};
-        use relvar_core::query::Query;
-        let mut catalog = constrained_catalog();
-        let mut constraints = catalog.constraints().clone();
-        constraints
-            .database_mut()
-            .assertions
-            .push(DeclarativeAssertion::new(
-                "children_have_parents",
-                "Every child has a parent",
-                AssertionCondition::IsEmpty(
-                    Query::scan("children").not_matching(Query::scan("parents")),
-                ),
-            ));
-        catalog.set_constraints(constraints).unwrap();
-        catalog
-    }
-
-    #[test]
-    fn test_catalog_assertions_round_trip() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("catalog.json");
-        assertion_catalog().save(&path).unwrap();
-
-        let loaded = Catalog::load(&path).unwrap();
-        let assertions = &loaded.constraints().database().assertions;
-        assert_eq!(assertions.len(), 1);
-        assert_eq!(assertions[0].name(), "children_have_parents");
-        assert!(loaded.constraints().relvar("parents").is_some());
-    }
-
-    #[test]
-    fn test_catalog_keeps_the_per_relvar_constraints_in_their_old_shape() {
-        // Older versions read `constraints` as a map from relvar name to
-        // its constraints; the database-wide section is a separate field.
-        let value = serde_json::to_value(assertion_catalog()).unwrap();
-        assert!(value["constraints"]["parents"]["keys"].is_object());
-        assert_eq!(
-            value["database_constraints"]["assertions"][0]["name"],
-            "children_have_parents"
-        );
-    }
-
-    #[test]
-    fn test_catalog_without_database_constraints_loads() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("catalog.json");
-        let value = serde_json::to_value(constrained_catalog()).unwrap();
-        assert!(value.get("database_constraints").is_none());
-        std::fs::write(&path, value.to_string()).unwrap();
-
-        let loaded = Catalog::load(&path).unwrap();
-        assert!(loaded.constraints().database().is_empty());
-        assert!(loaded.constraints().relvar("children").is_some());
-    }
-
-    #[test]
-    fn test_catalog_rejects_assertion_on_unknown_relation() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("catalog.json");
-        let mut value = serde_json::to_value(assertion_catalog()).unwrap();
-        // Forge a catalog whose assertion outlives the relations it reads.
-        value["constraints"] = serde_json::json!({});
-        let relations = value["relations"].as_object_mut().unwrap();
-        relations.remove("parents");
-        std::fs::write(&path, value.to_string()).unwrap();
-
-        assert!(matches!(
-            Catalog::load(&path),
-            Err(CatalogError::ConstraintOnUnknownRelation(name)) if name == "parents"
-        ));
-    }
-
-    #[test]
-    fn test_catalog_drop_relation_referenced_by_assertion_is_rejected() {
-        let mut catalog = assertion_catalog();
-        let mut constraints = catalog.constraints().clone();
-        constraints.remove_relvar("children");
-        catalog.set_constraints(constraints).unwrap();
-
-        assert!(matches!(
-            catalog.drop_relation("children"),
-            Err(CatalogError::RelationReferencedByAssertion { relation, assertion })
-                if relation == "children" && assertion == "children_have_parents"
-        ));
-        assert!(catalog.relation_exists("children"));
-    }
-
-    #[test]
-    fn test_catalog_load_limit() {
-        use std::io::Write;
-        let temp_file = NamedTempFile::new().unwrap();
-        let path = temp_file.path();
-
-        // Write 20 bytes
-        {
-            let mut file = File::create(path).unwrap();
-            file.write_all(&[b'a'; 20]).unwrap();
-        }
-
-        // Try to load with limit 10
-        let result = Catalog::load_with_limit(path, 10);
-        assert!(result.is_err());
-        match result.unwrap_err() {
-            CatalogError::Serialization(msg) => {
-                assert_eq!(msg, "Catalog file too large");
-            }
-            err => panic!("Expected Serialization error, got {:?}", err),
-        }
-    }
-}
+mod tests;
