@@ -1,6 +1,8 @@
-//! Regression tests: a torn final WAL frame (crash mid-append) ends the
-//! log instead of making the database unopenable, while corruption in the
-//! middle of the log is still rejected.
+//! Regression tests: a torn final WAL flush (crash mid-flush) ends the log
+//! instead of making the database unopenable, while corruption in the
+//! middle of the log is still rejected. The WAL is CRC-checked pages on a
+//! block device (ADR 0002): page 0 is the header, pages 1 and 2 are the
+//! tail slots, and full pages follow from page 3.
 
 use super::common::*;
 use crate::persistent_engine::*;
@@ -10,19 +12,25 @@ use relvar_core::values::ScalarValue;
 use std::path::Path;
 use tempfile::TempDir;
 
-/// Byte ranges `[start, end)` of every v2 frame in a WAL file, parsed from
-/// the frame headers (`[lsn u64][len u64][payload][crc u32]` after the
-/// 8-byte magic).
-fn frame_ranges(wal: &[u8]) -> Vec<(usize, usize)> {
-    let mut ranges = Vec::new();
-    let mut offset = 8;
-    while offset < wal.len() {
-        let len = u64::from_le_bytes(wal[offset + 8..offset + 16].try_into().unwrap()) as usize;
-        let end = offset + 16 + len + 4;
-        ranges.push((offset, end));
-        offset = end;
-    }
-    ranges
+const PAGE: usize = relvar_storage_core::page::PAGE_SIZE;
+const HEADER: usize = relvar_storage_core::wal_page::DATA_PAGE_HEADER;
+
+/// Payload length recorded in a WAL data page (low 31 bits of `used`).
+fn payload_len(page: &[u8]) -> usize {
+    let used = u32::from_le_bytes(page[32..36].try_into().unwrap());
+    (used & !(1 << 31)) as usize
+}
+
+/// Byte offset of the page the last flush wrote (the highest `seq`).
+fn latest_page(wal: &[u8]) -> usize {
+    let seq = |page: &[u8]| u64::from_le_bytes(page[20..28].try_into().unwrap());
+    let (index, _) = wal
+        .chunks(PAGE)
+        .enumerate()
+        .skip(1)
+        .max_by_key(|(_, page)| seq(page))
+        .unwrap();
+    index * PAGE
 }
 
 /// Copies every file of `from` into `to`.
@@ -63,38 +71,63 @@ fn committed_alice_and_bob() -> TempDir {
     dir
 }
 
+/// Opens a copy of `source` whose WAL was replaced by `wal`, and checks that
+/// Bob's torn commit is gone and that the log accepts new commits.
+fn assert_recovers_without_bob(source: &Path, wal: &[u8], label: &str) {
+    let dir = TempDir::new().unwrap();
+    copy_dir(source, dir.path());
+    std::fs::write(dir.path().join("wal.log"), wal).unwrap();
+
+    let mut engine =
+        PersistentEngine::open(dir.path()).unwrap_or_else(|e| panic!("open failed ({label}): {e}"));
+    // Bob's last flush is torn: his transaction never committed.
+    assert_eq!(names(&engine), vec!["Alice"], "{label}");
+
+    // The torn pages were discarded: appending and reopening works.
+    engine
+        .insert_tuple("TEST", tuple! { id: 3i64, name: "Carol" })
+        .unwrap();
+    drop(engine);
+    let engine = PersistentEngine::open(dir.path())
+        .unwrap_or_else(|e| panic!("reopen failed ({label}): {e}"));
+    assert_eq!(names(&engine), vec!["Alice", "Carol"], "{label}");
+}
+
 #[test]
-fn test_open_tolerates_torn_final_frame_at_every_offset() {
+fn test_open_tolerates_torn_final_page_at_every_byte() {
     let source = committed_alice_and_bob();
     let wal = std::fs::read(source.path().join("wal.log")).unwrap();
-    let (last_start, last_end) = *frame_ranges(&wal).last().unwrap();
-    assert_eq!(last_end, wal.len());
+    assert_eq!(wal.len() % PAGE, 0);
+    // Bob's commit is a small flush: one tail slot copy.
+    let last = latest_page(&wal);
+    let covered = HEADER + payload_len(&wal[last..last + PAGE]);
 
-    for cut in last_start..last_end {
-        let dir = TempDir::new().unwrap();
-        copy_dir(source.path(), dir.path());
-        std::fs::write(dir.path().join("wal.log"), &wal[..cut]).unwrap();
-
-        let mut engine = PersistentEngine::open(dir.path())
-            .unwrap_or_else(|e| panic!("open failed with the WAL cut at {cut}: {e}"));
-        // Bob's Commit frame is torn: his transaction never committed.
-        assert_eq!(names(&engine), vec!["Alice"], "cut at {cut}");
-
-        // The torn bytes were truncated: appending and reopening works.
-        engine
-            .insert_tuple("TEST", tuple! { id: 3i64, name: "Carol" })
-            .unwrap();
-        drop(engine);
-        let engine = PersistentEngine::open(dir.path())
-            .unwrap_or_else(|e| panic!("reopen failed after cut at {cut}: {e}"));
-        assert_eq!(names(&engine), vec!["Alice", "Carol"], "cut at {cut}");
+    for byte in 0..covered {
+        let mut torn = wal.clone();
+        torn[last + byte] ^= 0xFF;
+        assert_recovers_without_bob(source.path(), &torn, &format!("byte {byte} flipped"));
     }
 }
 
 #[test]
-fn test_open_tolerates_torn_wal_magic() {
+fn test_open_tolerates_wal_cut_inside_final_page() {
+    let source = committed_alice_and_bob();
+    let wal = std::fs::read(source.path().join("wal.log")).unwrap();
+    let last = wal.len() - PAGE;
+    assert_eq!(
+        latest_page(&wal),
+        last,
+        "Bob's commit is the file's last page"
+    );
+    for cut in [last, last + 1, last + PAGE / 2, wal.len() - 1] {
+        assert_recovers_without_bob(source.path(), &wal[..cut], &format!("cut at {cut}"));
+    }
+}
+
+#[test]
+fn test_open_tolerates_torn_wal_header() {
     let dir = TempDir::new().unwrap();
-    std::fs::write(dir.path().join("wal.log"), &b"RELVAR02"[..3]).unwrap();
+    std::fs::write(dir.path().join("wal.log"), b"REL").unwrap();
 
     let mut engine = PersistentEngine::open(dir.path()).unwrap();
     engine.create_relation("TEST", test_rel_type()).unwrap();
@@ -107,37 +140,29 @@ fn test_open_tolerates_torn_wal_magic() {
 }
 
 #[test]
-fn test_open_rejects_corruption_followed_by_valid_frames() {
-    let dir = committed_alice_and_bob();
+fn test_open_rejects_corruption_followed_by_valid_flushes() {
+    let dir = TempDir::new().unwrap();
+    let mut engine = PersistentEngine::open(dir.path()).unwrap();
+    engine.create_relation("TEST", test_rel_type()).unwrap();
+    let long_name = "x".repeat(300);
+    for id in 0..40i64 {
+        engine
+            .insert_tuple("TEST", tuple! { id: id, name: long_name.as_str() })
+            .unwrap();
+    }
+    drop(engine);
     let path = dir.path().join("wal.log");
     let mut wal = std::fs::read(&path).unwrap();
-    let ranges = frame_ranges(&wal);
-    assert!(ranges.len() > 3);
-    // Flip a payload byte of the second frame: valid frames follow it.
-    let (start, _) = ranges[1];
-    wal[start + 16] ^= 0xFF;
+    assert!(wal.len() / PAGE > 4, "expected full pages after the slots");
+    // Flip a payload byte of the first full page: later flushes follow it.
+    wal[3 * PAGE + HEADER + 1] ^= 0xFF;
     std::fs::write(&path, &wal).unwrap();
 
     let result = PersistentEngine::open(dir.path());
     assert!(
         result.is_err(),
-        "mid-log corruption must be rejected, not truncated away"
+        "mid-log corruption must be rejected, not discarded"
     );
-    // Nothing was truncated: the file is untouched.
+    // Nothing was discarded: the file is untouched.
     assert_eq!(std::fs::read(&path).unwrap(), wal);
-}
-
-#[test]
-fn test_open_rejects_corrupted_length_followed_by_valid_frames() {
-    let dir = committed_alice_and_bob();
-    let path = dir.path().join("wal.log");
-    let mut wal = std::fs::read(&path).unwrap();
-    let ranges = frame_ranges(&wal);
-    // Corrupt the first frame's length field so it claims to run past EOF.
-    let (start, _) = ranges[0];
-    let past_eof = (wal.len() as u64).to_le_bytes();
-    wal[start + 8..start + 16].copy_from_slice(&past_eof);
-    std::fs::write(&path, &wal).unwrap();
-
-    assert!(PersistentEngine::open(dir.path()).is_err());
 }

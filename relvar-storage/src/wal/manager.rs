@@ -1,26 +1,32 @@
 //! WAL manager for coordinating log writes and flushes.
 //!
 //! The WalManager maintains a buffer of log records and coordinates their
-//! writing to disk. It provides group commit functionality to batch multiple
-//! log records into a single fsync operation.
+//! writing to the log's block device. It provides group commit: many
+//! records are batched into one flush and one device sync.
 //!
-//! Two on-disk formats are supported:
-//!
-//! - **V2** (current): magic `RELVAR02`; frames are
-//!   `[lsn: u64 LE][payload_len: u64 LE][postcard payload][crc32: u32 LE]`.
-//!   The CRC detects torn writes. New files are always created as V2.
-//! - **V1** (pre-v0.7): magic `RELVAR01`; frames are
-//!   `[lsn: u64 LE][payload_len: u64 LE][postcard payload]` with no CRC.
-//!   V1 files stay readable *and* appendable: the manager keeps writing
-//!   whichever format the file already uses, so a file never mixes layouts.
+//! The log lives in its own [`BlockDevice`] (see ADR 0002). Page 0 is a
+//! header holding the log's epoch. The CRC-framed records
+//! (`[lsn u64][len u64][postcard payload][crc32]`) form a byte stream cut
+//! into pages: full pages are written once to their home page, and the
+//! partly filled last page alternates between two tail slots, so a small
+//! flush rewrites one page and never overwrites a durable one. Each page
+//! has its own CRC and names its flush and that flush's page count, so a
+//! crash mid-flush is detected and discarded on open
+//! ([`relvar_storage_core::wal_page`] has the layout).
 
 use super::error::WalError;
-use super::{
-    Lsn, WAL_MAGIC_V1, WAL_MAGIC_V2, WalRecord, decode_frames, decode_legacy_frames, encode_frame,
-};
+use super::{Lsn, WalRecord, decode_frames, encode_frame};
+use crate::storage::heap::DefaultBlockDevice;
+use alloc::string::ToString;
+use alloc::vec::Vec;
+use relvar_storage_core::device::BlockDevice;
+use relvar_storage_core::page::{PAGE_SIZE, PageId};
 use relvar_storage_core::wal::WalError as CoreWalError;
-use std::fs::{File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use relvar_storage_core::wal_page::{
+    DATA_PAGE_CAPACITY, FIRST_HOME_PAGE, PageMeta, TAIL_SLOTS, WAL_PAGE_MAGIC, WalPageError,
+    decode_data_page, decode_header, encode_data_page, encode_header, home_page,
+};
+#[cfg(feature = "std")]
 use std::path::Path;
 
 /// Default WAL buffer size (1MB).
@@ -28,21 +34,8 @@ use std::path::Path;
 /// This allows batching many small records before flushing to disk.
 pub const DEFAULT_BUFFER_SIZE: usize = 1024 * 1024;
 
-/// Maximum allowed WAL file size (2GB) before rotation is required to prevent OOM.
+/// Maximum allowed WAL size (2GB) before rotation is required to prevent OOM.
 pub const MAX_WAL_SIZE: u64 = 2 * 1024 * 1024 * 1024;
-
-/// On-disk WAL format, detected from the file's magic header.
-///
-/// New files are always created as [`WalFormat::V2`]. V1 files (written
-/// before v0.7) stay appendable: the manager keeps writing whichever
-/// format the file already uses, so a file never mixes frame layouts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WalFormat {
-    /// Pre-v0.7: magic `RELVAR01`, `[lsn][len][postcard]` frames, no CRC.
-    V1,
-    /// Current: magic `RELVAR02`, `[lsn][len][postcard][crc32]` frames.
-    V2,
-}
 
 /// Maps a framing error from the storage core to the host [`WalError`].
 ///
@@ -64,11 +57,7 @@ fn map_frame_error(lsn: Lsn, error: CoreWalError) -> WalError {
 /// # Examples
 ///
 /// ```ignore
-/// use relvar_storage::wal::WalManager;
-/// use relvar_storage::wal::WalRecord;
-/// use relvar_storage::wal::TransactionId;
-///
-/// let mut wal = WalManager::create("data.wal").unwrap();
+/// let mut wal = WalManager::create_on(MemBlockDevice::new()).unwrap();
 ///
 /// // Log a transaction begin
 /// let txn_id = TransactionId::new(1);
@@ -76,13 +65,30 @@ fn map_frame_error(lsn: Lsn, error: CoreWalError) -> WalError {
 ///
 /// // Flush ensures durability
 /// wal.flush().unwrap();
-/// ```ignore
-pub struct WalManager {
-    /// The log file.
-    log_file: File,
+/// ```
+pub struct WalManager<D: BlockDevice = DefaultBlockDevice> {
+    /// The block device the log's pages live on (the WAL file on a host, a
+    /// flash partition on a board).
+    device: D,
 
-    /// On-disk format of this file (V1 legacy or V2 CRC-framed).
-    format: WalFormat,
+    /// This log's epoch: every page it writes carries it, so pages from an
+    /// older log on the same device never read as part of this one.
+    epoch: u64,
+
+    /// Stream pages that are full and written to their home pages; the
+    /// tail is stream page `full_pages`.
+    full_pages: u64,
+
+    /// Bytes of the tail: the partly filled last stream page (always
+    /// shorter than a page's capacity).
+    tail: Vec<u8>,
+
+    /// Which of [`TAIL_SLOTS`] holds the durable copy of the tail, if the
+    /// tail is not empty. The next flush writes the other slot.
+    tail_slot: Option<usize>,
+
+    /// Sequence number of the next flush attempt.
+    next_seq: u64,
 
     /// Current LSN (next to be assigned).
     current_lsn: Lsn,
@@ -97,130 +103,147 @@ pub struct WalManager {
     flush_lsn: Lsn,
 
     /// Test-only failure injection: when set, the next [`WalManager::log`]
-    /// call fails with an I/O error instead of logging.
+    /// call fails instead of logging.
     #[cfg(test)]
     fail_next_log: bool,
 
     /// Test-only failure injection: when set, the next [`WalManager::flush`]
-    /// call fails with an I/O error instead of flushing.
+    /// call fails instead of flushing.
     #[cfg(test)]
     fail_next_flush: bool,
 
     /// Test-only failure injection: when `Some(n)`, the `n`th upcoming
-    /// [`WalManager::flush`] call fails with an I/O error instead of
-    /// flushing (0 = the next flush). Lets tests target a specific flush
-    /// in a multi-flush operation such as commit.
+    /// [`WalManager::flush`] call fails instead of flushing (0 = the next
+    /// flush). Lets tests target a specific flush in a multi-flush
+    /// operation such as commit.
     #[cfg(test)]
     fail_flush_in: Option<u32>,
 
     /// Test-only failure injection: when `Some(n)`, the `n`th upcoming
-    /// [`WalManager::log`] call fails with an I/O error (0 = the next
-    /// log). Lets tests fail a multi-record operation part-way.
+    /// [`WalManager::log`] call fails (0 = the next log). Lets tests fail a
+    /// multi-record operation part-way.
     #[cfg(test)]
     fail_log_in: Option<u32>,
 }
 
-impl WalManager {
-    /// Creates a new WAL file and initializes the manager.
+/// The durable state [`WalManager::open_on`] found on the device.
+#[derive(Default)]
+struct Scanned {
+    /// Frame bytes of the log, in order (home pages, then the tail).
+    stream: Vec<u8>,
+    /// Stream pages at home.
+    full_pages: u64,
+    /// Bytes of the tail (also the end of `stream`).
+    tail: Vec<u8>,
+    /// The tail slot holding the tail.
+    tail_slot: Option<usize>,
+    /// The highest flush sequence number on the device.
+    max_seq: u64,
+}
+
+impl<D: BlockDevice> WalManager<D>
+where
+    WalError: From<D::Error>,
+{
+    /// Starts a new, empty log on `device` and initializes the manager.
     ///
-    /// New files always use the V2 format (magic `RELVAR02`, CRC-framed).
+    /// Anything already on the device is abandoned: the new log's epoch is
+    /// higher than that of every page found there, so none of them can be
+    /// read as part of it.
     ///
     /// # Errors
     ///
-    /// Returns `WalError::Io` if file creation or header write fails.
-    pub fn create<P: AsRef<Path>>(path: P) -> Result<Self, WalError> {
-        let mut log_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(path)?;
-
-        // Write magic header
-        log_file.write_all(WAL_MAGIC_V2)?;
-        log_file.sync_all()?;
-
-        Ok(Self {
-            log_file,
-            format: WalFormat::V2,
-            current_lsn: Lsn::new(1),
-            buffer: Vec::with_capacity(DEFAULT_BUFFER_SIZE),
-            buffer_capacity: DEFAULT_BUFFER_SIZE,
-            flush_lsn: Lsn::new(0),
-            #[cfg(test)]
-            fail_next_log: false,
-            #[cfg(test)]
-            fail_next_flush: false,
-            #[cfg(test)]
-            fail_flush_in: None,
-            #[cfg(test)]
-            fail_log_in: None,
-        })
+    /// Returns the device's error if the header cannot be written durably.
+    pub fn create_on(mut device: D) -> Result<Self, WalError> {
+        let epoch = highest_epoch_on(&mut device)?.wrapping_add(1).max(1);
+        device.write_page(0, &encode_header(epoch))?;
+        device.flush()?;
+        Ok(Self::with_state(
+            device,
+            epoch,
+            Scanned::default(),
+            Lsn::new(0),
+        ))
     }
 
-    /// Opens an existing WAL file.
+    /// Opens the log on `device`, recovering from a crash mid-flush.
     ///
-    /// Detects the on-disk format from the magic header: `RELVAR02` files
-    /// use CRC-framed V2 records, `RELVAR01` files use legacy V1 framing.
-    /// Appending to a V1 file keeps writing V1 frames (formats are never
-    /// mixed within a file).
-    ///
-    /// # Torn tails
-    ///
-    /// A crash in the middle of an append can leave the final frame
-    /// incomplete or with a bad checksum. Such a torn FINAL frame was never
-    /// acknowledged as durable (its flush never completed), so `open`
-    /// treats it as the end of the log and truncates the file back to the
-    /// last valid frame — otherwise later appends would land behind
-    /// garbage. A bad frame that is followed by a valid frame is
-    /// corruption in the middle of the log and is rejected; nothing is
-    /// truncated then. A file torn inside its 8-byte magic (a crash during
-    /// [`WalManager::create`]) holds no records and is re-initialized.
+    /// The log is the state the last *complete* flush left: every page that
+    /// flush wrote is valid. Pages of a later, unfinished flush were never
+    /// acknowledged as durable (their sync never returned), so they are
+    /// discarded: zeroed on the device. A damaged page *before* the end of
+    /// the last complete flush is corruption in the middle of the log and is
+    /// rejected; nothing is changed then. A device
+    /// with no valid header and no data pages (a crash during
+    /// [`create_on`](Self::create_on)) holds no records and is
+    /// re-initialized.
     ///
     /// # Errors
     ///
-    /// Returns `WalError::Io` if file open fails.
-    /// Returns `WalError::Corrupted` if the header is invalid or a corrupt
-    /// frame is followed by valid frames.
-    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, WalError> {
-        let mut log_file = OpenOptions::new().read(true).write(true).open(path)?;
+    /// Returns the device's error if pages cannot be read or written.
+    /// Returns `WalError::Corrupted` if the header is invalid or records are
+    /// damaged in the middle of the log.
+    /// Returns `WalError::TooLarge` if the log exceeds [`MAX_WAL_SIZE`].
+    pub fn open_on(mut device: D) -> Result<Self, WalError> {
+        let log_bytes = device.page_count().saturating_mul(PAGE_SIZE as u64);
+        if log_bytes > MAX_WAL_SIZE {
+            return Err(WalError::TooLarge(log_bytes, MAX_WAL_SIZE));
+        }
 
-        // Verify magic header and detect format
-        let mut magic = Vec::with_capacity(8);
-        use std::io::Read;
-        (&mut log_file).take(8).read_to_end(&mut magic)?;
-
-        let format = if magic.as_slice() == WAL_MAGIC_V1 {
-            WalFormat::V1
-        } else if magic.as_slice() == WAL_MAGIC_V2 {
-            WalFormat::V2
-        } else if magic.len() < WAL_MAGIC_V2.len() && WAL_MAGIC_V2.starts_with(&magic) {
-            // Torn magic: `create` crashed before its header was durable,
-            // so no record was ever written. Re-initialize as empty V2.
-            log_file.set_len(0)?;
-            log_file.seek(SeekFrom::Start(0))?;
-            log_file.write_all(WAL_MAGIC_V2)?;
-            log_file.sync_all()?;
-            WalFormat::V2
-        } else {
-            return Err(WalError::Corrupted(
-                Lsn::new(0),
-                "Invalid WAL magic header".to_string(),
-            ));
+        let mut page = [0u8; PAGE_SIZE];
+        device.read_page(0, &mut page)?;
+        if device.page_count() == 0 && is_torn_header(&page) {
+            // Not even a whole header page, and what is there is the start
+            // of one: `create_on` crashed first.
+            return Self::create_on(device);
+        }
+        let epoch = match decode_header(&page) {
+            Ok(epoch) => epoch,
+            Err(WalPageError::Blank | WalPageError::BadChecksum) if device.page_count() <= 1 => {
+                // Torn header: `create_on` crashed before its header was
+                // durable, so no record was ever written.
+                return Self::create_on(device);
+            }
+            Err(WalPageError::BadMagic) => {
+                return Err(WalError::Corrupted(
+                    Lsn::new(0),
+                    "Invalid WAL magic header".to_string(),
+                ));
+            }
+            Err(error) => {
+                return Err(WalError::Corrupted(
+                    Lsn::new(0),
+                    alloc::format!("WAL header: {error}"),
+                ));
+            }
         };
 
-        // Scan WAL to find the actual last LSN (records are variable
-        // length, so the file length alone says nothing), truncating a
-        // torn final frame.
-        let (current_lsn, flush_lsn) = Self::scan_for_last_lsn(&mut log_file, format)?;
+        let scanned = scan_pages(&mut device, epoch)?;
 
-        Ok(Self {
-            log_file,
-            format,
-            current_lsn,
+        // Frames never straddle a flush boundary, so a frame that does not
+        // decode inside completed flushes is corruption, not a torn write.
+        let mut last_lsn = Lsn::new(0);
+        for item in decode_frames(&scanned.stream) {
+            let (lsn, _) = item.map_err(|e| WalError::Corrupted(last_lsn, e.to_string()))?;
+            last_lsn = lsn;
+        }
+
+        Ok(Self::with_state(device, epoch, scanned, last_lsn))
+    }
+
+    fn with_state(device: D, epoch: u64, scanned: Scanned, last_lsn: Lsn) -> Self {
+        Self {
+            device,
+            epoch,
+            full_pages: scanned.full_pages,
+            tail: scanned.tail,
+            tail_slot: scanned.tail_slot,
+            next_seq: scanned.max_seq.saturating_add(1),
+            current_lsn: last_lsn.next(),
             buffer: Vec::with_capacity(DEFAULT_BUFFER_SIZE),
             buffer_capacity: DEFAULT_BUFFER_SIZE,
-            flush_lsn,
+            // Everything found on the device is durable.
+            flush_lsn: last_lsn,
             #[cfg(test)]
             fail_next_log: false,
             #[cfg(test)]
@@ -229,57 +252,37 @@ impl WalManager {
             fail_flush_in: None,
             #[cfg(test)]
             fail_log_in: None,
-        })
+        }
     }
 
-    /// Logs a record to the WAL buffer.
+    /// Logs a record and returns its LSN.
     ///
-    /// Provides the newly assigned LSN for this record. If the buffer is full,
-    /// it will be automatically flushed before adding the new record.
-    ///
-    /// The record is framed in the file's format: V2 files get
-    /// CRC-protected frames via the storage core; V1 files keep the legacy
-    /// `[lsn][len][postcard]` framing so formats are never mixed.
+    /// The record is appended to the in-memory buffer. If the buffer is full,
+    /// it is automatically flushed first.
     ///
     /// # Errors
     ///
     /// Returns `WalError::Record` if serialization fails.
-    /// Returns `WalError::Io` if flush fails.
+    /// Returns the device's error if an automatic flush fails.
     pub fn log(&mut self, record: WalRecord) -> Result<Lsn, WalError> {
         // Test-only failure injection (see `fail_next_log`).
         #[cfg(test)]
         if self.fail_next_log {
             self.fail_next_log = false;
-            return Err(WalError::Io(std::io::Error::other(
-                "injected WAL log failure",
-            )));
+            return Err(WalError::Device("injected WAL log failure".to_string()));
         }
         // Test-only failure injection (see `fail_log_in`).
         #[cfg(test)]
         if let Some(n) = self.fail_log_in {
             if n == 0 {
                 self.fail_log_in = None;
-                return Err(WalError::Io(std::io::Error::other(
-                    "injected WAL log failure",
-                )));
+                return Err(WalError::Device("injected WAL log failure".to_string()));
             }
             self.fail_log_in = Some(n - 1);
         }
 
         let lsn = self.current_lsn;
-
-        // Frame the record in the file's format (never mix V1 and V2).
-        let frame = match self.format {
-            WalFormat::V1 => {
-                let serialized = record.serialize()?;
-                let mut frame = Vec::with_capacity(16 + serialized.len());
-                frame.extend_from_slice(&lsn.value().to_le_bytes());
-                frame.extend_from_slice(&(serialized.len() as u64).to_le_bytes());
-                frame.extend_from_slice(&serialized);
-                frame
-            }
-            WalFormat::V2 => encode_frame(lsn, &record).map_err(|e| map_frame_error(lsn, e))?,
-        };
+        let frame = encode_frame(lsn, &record).map_err(|e| map_frame_error(lsn, e))?;
 
         // Auto-flush if the buffer would overflow.
         if self
@@ -300,22 +303,27 @@ impl WalManager {
         Ok(lsn)
     }
 
-    /// Flushes the buffer to disk and performs fsync.
+    /// Flushes the buffer to the device and syncs it.
     ///
-    /// All buffered records are written to the log file and synchronized
-    /// to disk, ensuring durability.
+    /// The buffered frames extend the log's byte stream. Stream pages that
+    /// become full are written to their home pages, which have never held
+    /// durable data, and what is left (the new tail) goes to the tail slot
+    /// that does not hold the current tail. Then the device is synced. Only
+    /// then are the records durable and the buffer cleared. A page holding
+    /// durable records is never rewritten, so a torn write can only damage
+    /// the flush in progress. A small flush rewrites just the tail: one
+    /// page, and the log does not grow.
     ///
     /// # Errors
     ///
-    /// Returns `WalError::Io` if write or sync fails.
+    /// Returns the device's error if a write or the sync fails. The buffer is
+    /// kept, so a later flush retries the same records.
     pub fn flush(&mut self) -> Result<(), WalError> {
         // Test-only failure injection (see `fail_next_flush`).
         #[cfg(test)]
         if self.fail_next_flush {
             self.fail_next_flush = false;
-            return Err(WalError::Io(std::io::Error::other(
-                "injected WAL flush failure",
-            )));
+            return Err(WalError::Device("injected WAL flush failure".to_string()));
         }
         // Test-only failure injection (see `fail_flush_in`): count down to
         // the targeted flush. Note `log`'s auto-flush on buffer overflow
@@ -324,9 +332,7 @@ impl WalManager {
         if let Some(n) = self.fail_flush_in {
             if n == 0 {
                 self.fail_flush_in = None;
-                return Err(WalError::Io(std::io::Error::other(
-                    "injected WAL flush failure",
-                )));
+                return Err(WalError::Device("injected WAL flush failure".to_string()));
             }
             self.fail_flush_in = Some(n - 1);
         }
@@ -335,84 +341,115 @@ impl WalManager {
             return Ok(());
         }
 
-        // Write buffer to file
-        self.log_file.write_all(&self.buffer)?;
+        let mut stream = Vec::with_capacity(self.tail.len() + self.buffer.len());
+        stream.extend_from_slice(&self.tail);
+        stream.extend_from_slice(&self.buffer);
+        let full = (stream.len() / DATA_PAGE_CAPACITY) as u64;
+        let new_tail_len = stream.len() % DATA_PAGE_CAPACITY;
+        // Pages on the device once this flush lands: the header, the slots
+        // and every home page.
+        let end_bytes =
+            home_page(self.full_pages.saturating_add(full)).saturating_mul(PAGE_SIZE as u64);
+        if end_bytes > MAX_WAL_SIZE {
+            return Err(WalError::TooLarge(end_bytes, MAX_WAL_SIZE));
+        }
+        let pages = stream.len().div_ceil(DATA_PAGE_CAPACITY);
+        let count =
+            u32::try_from(pages).map_err(|_| WalError::TooLarge(end_bytes, MAX_WAL_SIZE))?;
 
-        // Ensure data is on disk (durability)
-        self.log_file.sync_all()?;
+        // Every attempt gets its own number, so pages a failed attempt left
+        // behind never count toward a later one.
+        let seq = self.next_seq;
+        self.next_seq = seq.saturating_add(1);
+        let slot = self.tail_slot.map_or(0, |current| 1 - current);
 
+        for (index, chunk) in (self.full_pages..).zip(stream.chunks(DATA_PAGE_CAPACITY)) {
+            let tail = chunk.len() < DATA_PAGE_CAPACITY;
+            let meta = PageMeta {
+                epoch: self.epoch,
+                index,
+                seq,
+                count,
+                tail,
+            };
+            let page = encode_data_page(&meta, chunk)
+                .map_err(|e| WalError::Corrupted(self.current_lsn, e.to_string()))?;
+            let target = if tail {
+                TAIL_SLOTS[slot]
+            } else {
+                home_page(index)
+            };
+            self.device.write_page(target, &page)?;
+        }
+
+        // Ensure the pages are durable before acknowledging the records.
+        self.device.flush()?;
+
+        self.full_pages += full;
+        stream.drain(..stream.len() - new_tail_len);
+        self.tail = stream;
+        self.tail_slot = (new_tail_len > 0).then_some(slot);
         // Update flush LSN to last logged record
         self.flush_lsn = Lsn::new(self.current_lsn.value() - 1);
-
-        // Clear buffer
         self.buffer.clear();
 
         Ok(())
     }
 
-    /// Retrieves the current LSN, representing the next sequential identifier to be assigned.
+    /// Gives back the block device, dropping records still in the buffer.
     ///
-    /// This is useful for checking the current logical position within the WAL
-    /// before performing new log writes.
+    /// Unflushed records were never durable, so this is what a crash leaves
+    /// behind: reopen the device with [`open_on`](Self::open_on) to recover.
+    /// Call [`flush`](Self::flush) first to keep them.
+    pub fn into_device(self) -> D {
+        self.device
+    }
+
+    /// Returns the current LSN (next LSN to be assigned).
     pub fn current_lsn(&self) -> Lsn {
         self.current_lsn
     }
 
-    /// Retrieves the LSN corresponding to the most recently flushed record.
-    ///
-    /// Any record with an LSN less than or equal to this value is guaranteed to
-    /// be durably persisted to disk. This is heavily utilized during checkpoints.
+    /// Returns the LSN of the last flushed record.
     pub fn flush_lsn(&self) -> Lsn {
         self.flush_lsn
     }
 
-    /// Retrieves the total size of the un-flushed log record buffer in bytes.
-    ///
-    /// This metric tracks how many bytes of WAL records are currently held in memory
-    /// pending a sync to disk. Once it exceeds `buffer_capacity`, a flush is triggered automatically.
+    /// Returns the current buffer size in bytes.
     pub fn buffer_size(&self) -> usize {
         self.buffer.len()
     }
 
-    /// Returns true if the buffer is empty.
+    /// Checks if the buffer is empty.
     pub fn is_buffer_empty(&self) -> bool {
         self.buffer.is_empty()
     }
 
-    /// Test-only: the next [`WalManager::log`] call fails with an I/O
-    /// error instead of logging. Used to exercise the engine's WAL failure
-    /// paths (begin/commit/abort ordering) deterministically.
+    /// Makes the next [`log`](Self::log) call fail (test-only).
     #[cfg(test)]
     pub fn inject_next_log_failure(&mut self) {
         self.fail_next_log = true;
     }
 
-    /// Test-only: the next [`WalManager::flush`] call fails with an I/O
-    /// error instead of flushing. Used to exercise the engine's WAL
-    /// failure paths (begin/commit ordering) deterministically.
+    /// Makes the next [`flush`](Self::flush) call fail (test-only).
     #[cfg(test)]
     pub fn inject_next_flush_failure(&mut self) {
         self.fail_next_flush = true;
     }
 
-    /// Test-only: the `n`th upcoming [`WalManager::flush`] call fails with
-    /// an I/O error instead of flushing (`n = 0` is the next flush).
-    /// Used to target a specific flush inside multi-flush operations such
-    /// as commit (whose commit-point flush is the second WAL flush).
+    /// Makes the `n`th upcoming [`flush`](Self::flush) fail (test-only).
     #[cfg(test)]
     pub fn inject_flush_failure_in(&mut self, n: u32) {
         self.fail_flush_in = Some(n);
     }
 
-    /// Test-only: the `n`th upcoming [`WalManager::log`] call fails with an
-    /// I/O error instead of logging (`n = 0` is the next log).
+    /// Makes the `n`th upcoming [`log`](Self::log) fail (test-only).
     #[cfg(test)]
     pub fn inject_log_failure_in(&mut self, n: u32) {
         self.fail_log_in = Some(n);
     }
 
-    /// Test-only: disarms every pending injected failure, so a test can
-    /// run bookkeeping steps without a leftover fault firing in them.
+    /// Clears every injected failure (test-only).
     #[cfg(test)]
     pub fn clear_injected_failures(&mut self) {
         self.fail_next_log = false;
@@ -421,713 +458,253 @@ impl WalManager {
         self.fail_log_in = None;
     }
 
-    /// Scans the WAL file and yields all records in order.
+    /// Scans all WAL records from the beginning.
     ///
-    /// This reads from the beginning of the WAL file (after the header)
-    /// and deserializes all records. Used during recovery. Frames are
-    /// decoded with the storage core: V2 files get CRC-checked decoding,
-    /// V1 files the legacy framing.
+    /// Flushes the buffer first, then reads every record on the device.
     ///
     /// # Errors
     ///
-    /// Returns `WalError::Io` if reading fails.
-    /// Returns `WalError::Corrupted` if a record cannot be deserialized.
+    /// Returns the device's error if reading fails.
+    /// Returns `WalError::Corrupted` if a record cannot be decoded.
     pub fn scan(&mut self) -> Result<Vec<(Lsn, WalRecord)>, WalError> {
-        let buffer = self.read_record_bytes()?;
+        self.flush()?;
 
-        // Both decoders yield the same item type; box them to share the loop.
-        let decoder: Box<dyn Iterator<Item = Result<(Lsn, WalRecord), CoreWalError>>> =
-            match self.format {
-                WalFormat::V1 => Box::new(decode_legacy_frames(&buffer)),
-                WalFormat::V2 => Box::new(decode_frames(&buffer)),
-            };
+        let mut stream = Vec::new();
+        let mut page = [0u8; PAGE_SIZE];
+        let reads = (0..self.full_pages)
+            .map(home_page)
+            .chain(self.tail_slot.map(|slot| TAIL_SLOTS[slot]));
+        for page_id in reads {
+            self.device.read_page(page_id, &mut page)?;
+            let data = decode_data_page(&page, self.epoch).map_err(|e| {
+                WalError::Corrupted(self.flush_lsn, alloc::format!("page {page_id}: {e}"))
+            })?;
+            stream.extend_from_slice(data.payload);
+        }
 
         let mut records = Vec::new();
         let mut last_lsn = Lsn::new(0);
-        for item in decoder {
+        for item in decode_frames(&stream) {
             let (lsn, record) = item.map_err(|e| WalError::Corrupted(last_lsn, e.to_string()))?;
             last_lsn = lsn;
             records.push((lsn, record));
         }
-
         Ok(records)
     }
+}
 
-    /// Reads the raw record bytes after the magic header into memory.
+#[cfg(feature = "std")]
+impl WalManager<crate::device::FileBlockDevice> {
+    /// Creates a new WAL file at `path` (replacing any file there) and
+    /// initializes the manager.
     ///
-    /// Flushes buffered records first and seeks back to the end afterwards,
-    /// so the file stays positioned for future appends.
-    fn read_record_bytes(&mut self) -> Result<Vec<u8>, WalError> {
-        use std::io::Read;
-
-        // Flush any buffered records first
-        self.flush()?;
-
-        // Enforce maximum file size to prevent unbounded memory allocation
-        let file_len = self.log_file.metadata()?.len();
-        if file_len > MAX_WAL_SIZE {
-            return Err(WalError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "WAL file too large: {} bytes (max {})",
-                    file_len, MAX_WAL_SIZE
-                ),
-            )));
-        }
-
-        // Seek to start of records (after magic header; both magics are 8 bytes)
-        self.log_file.seek(SeekFrom::Start(8))?;
-
-        let mut buffer = Vec::new();
-
-        // Read entire file into buffer, capped at 2GB to prevent unbounded allocation DoS
-        (&mut self.log_file)
-            .take(MAX_WAL_SIZE)
-            .read_to_end(&mut buffer)?;
-
-        // Seek back to end for future writes
-        self.log_file.seek(SeekFrom::End(0))?;
-
-        Ok(buffer)
-    }
-
-    /// Scans the WAL file to find the last LSN.
+    /// # Errors
     ///
-    /// Returns (next_lsn, last_flushed_lsn) by parsing the entire WAL.
-    /// This is necessary because WAL records are variable-length.
+    /// Returns `WalError::Io` if file creation or the header write fails.
+    pub fn create<P: AsRef<Path>>(path: P) -> Result<Self, WalError> {
+        Self::create_on(crate::device::FileBlockDevice::create(path)?)
+    }
+
+    /// Opens the existing WAL file at `path` (see
+    /// [`open_on`](Self::open_on)).
     ///
-    /// A torn final frame (nothing valid follows it) ends the log: the
-    /// file is truncated back to the last valid frame and synced, so later
-    /// appends follow valid data. A bad frame followed by a valid one is
-    /// mid-log corruption and fails with `WalError::Corrupted`.
-    fn scan_for_last_lsn(log_file: &mut File, format: WalFormat) -> Result<(Lsn, Lsn), WalError> {
-        use std::io::Read;
-
-        // Seek to start of records (after magic header; both magics are 8 bytes)
-        log_file.seek(SeekFrom::Start(8))?;
-
-        // Enforce maximum file size to prevent unbounded memory allocation
-        let file_len = log_file.metadata()?.len();
-        if file_len > MAX_WAL_SIZE {
-            return Err(WalError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "WAL file too large: {} bytes (max {})",
-                    file_len, MAX_WAL_SIZE
-                ),
-            )));
-        }
-
-        let mut buffer = Vec::new();
-        (&mut *log_file)
-            .take(MAX_WAL_SIZE)
-            .read_to_end(&mut buffer)?;
-
-        let prefix = valid_prefix(&buffer, format);
-        if prefix.len < buffer.len() {
-            if let Some(error) = prefix.error
-                && has_valid_frame_after(&buffer, prefix.len, prefix.last_lsn, format)
-            {
-                // A bad frame with valid frames behind it is not a torn
-                // append: refuse to open rather than drop durable records.
-                return Err(WalError::Corrupted(prefix.last_lsn, error.to_string()));
-            }
-            // Torn final frame: cut it off so appends follow valid data.
-            log_file.set_len(8 + prefix.len as u64)?;
-            log_file.sync_all()?;
-        }
-        log_file.seek(SeekFrom::End(0))?;
-
-        // Next LSN is last_lsn + 1
-        let next_lsn = prefix.last_lsn.next();
-
-        // All scanned records are flushed (they're on disk)
-        let flush_lsn = prefix.last_lsn;
-
-        Ok((next_lsn, flush_lsn))
+    /// # Errors
+    ///
+    /// Returns `WalError::Io` if the file cannot be opened, and otherwise
+    /// what [`open_on`](Self::open_on) returns.
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, WalError> {
+        // `FileBlockDevice::open` creates a missing file; a WAL that is not
+        // there must not silently become an empty log.
+        std::fs::metadata(path.as_ref())?;
+        Self::open_on(crate::device::FileBlockDevice::open(path)?)
     }
 }
 
-/// The valid prefix of a WAL record stream (the bytes after the magic).
-struct ValidPrefix {
-    /// Length in bytes of the decodable prefix.
-    len: usize,
-    /// LSN of the last decodable frame (`0` when there is none).
-    last_lsn: Lsn,
-    /// The decode error that ended the prefix, if any. `None` with
-    /// `len < data.len()` means a legacy tail too short for a header.
-    error: Option<CoreWalError>,
+/// Whether `page` is the start of a header page followed by nothing: a
+/// header write that tore before it finished.
+fn is_torn_header(page: &[u8; PAGE_SIZE]) -> bool {
+    let matched = page
+        .iter()
+        .zip(WAL_PAGE_MAGIC.iter())
+        .take_while(|(byte, magic)| byte == magic)
+        .count();
+    page[matched..].iter().all(|&byte| byte == 0)
 }
 
-/// Decodes `data` until the first bad frame.
-fn valid_prefix(data: &[u8], format: WalFormat) -> ValidPrefix {
-    match format {
-        WalFormat::V1 => {
-            let mut decoder = decode_legacy_frames(data);
-            walk_frames(&mut decoder, |d| d.offset())
-        }
-        WalFormat::V2 => {
-            let mut decoder = decode_frames(data);
-            walk_frames(&mut decoder, |d| d.offset())
-        }
-    }
-}
-
-/// Drives a frame decoder to its end, recording the valid prefix.
-fn walk_frames<D>(decoder: &mut D, offset: impl Fn(&D) -> usize) -> ValidPrefix
-where
-    D: Iterator<Item = Result<(Lsn, WalRecord), CoreWalError>>,
-{
-    let mut last_lsn = Lsn::new(0);
-    loop {
-        match decoder.next() {
-            Some(Ok((lsn, _))) => last_lsn = lsn,
-            Some(Err(error)) => {
-                return ValidPrefix {
-                    len: offset(decoder),
-                    last_lsn,
-                    error: Some(error),
-                };
-            }
-            None => {
-                return ValidPrefix {
-                    len: offset(decoder),
-                    last_lsn,
-                    error: None,
-                };
-            }
-        }
-    }
-}
-
-/// Smallest possible frame: 16 header bytes, a 1-byte payload and (V2)
-/// a 4-byte CRC. Bounds how many frames the bytes after a bad frame could
-/// hold, which bounds the LSNs a genuine later frame could carry.
-const MIN_FRAME_LEN: usize = 16 + 1;
-
-/// Does a valid frame start anywhere after the bad frame at `bad`?
+/// The highest epoch found anywhere on `device`, or 0 for a blank device.
 ///
-/// A genuine later frame continues the LSN sequence: its LSN exceeds
-/// `last_lsn` by at most the number of frames that fit in the remaining
-/// bytes. Only offsets carrying such an LSN are fully decoded (CRC-checked
-/// for V2), so the resync costs O(1) per byte on random data.
-fn has_valid_frame_after(data: &[u8], bad: usize, last_lsn: Lsn, format: WalFormat) -> bool {
-    let remaining = data.len().saturating_sub(bad);
-    let max_lsn = last_lsn
-        .value()
-        .saturating_add((remaining / MIN_FRAME_LEN) as u64 + 1);
-    (bad + 1..data.len().saturating_sub(MIN_FRAME_LEN - 1)).any(|start| {
-        let Some(lsn) = data
-            .get(start..start + 8)
-            .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
-            .map(u64::from_le_bytes)
-        else {
-            return false;
+/// Reads every data page's epoch field without checking its CRC, so even a
+/// damaged header cannot let a new log reuse an epoch an old page carries.
+fn highest_epoch_on<D: BlockDevice>(device: &mut D) -> Result<u64, WalError>
+where
+    WalError: From<D::Error>,
+{
+    let mut page = [0u8; PAGE_SIZE];
+    let mut highest = 0;
+    for page_id in 0..device.page_count() {
+        device.read_page(page_id, &mut page)?;
+        let epoch = if page_id == 0 {
+            decode_header(&page).unwrap_or(0)
+        } else {
+            let mut field = [0u8; 8];
+            field.copy_from_slice(&page[4..12]);
+            u64::from_le_bytes(field)
         };
-        if lsn <= last_lsn.value() || lsn > max_lsn {
-            return false;
+        highest = highest.max(epoch);
+    }
+    Ok(highest)
+}
+
+/// A valid data page found on the device.
+struct Found {
+    /// Where it was read from.
+    page_id: PageId,
+    /// Its fixed fields.
+    meta: PageMeta,
+    /// Its payload.
+    payload: Vec<u8>,
+}
+
+/// Reads every data page of the log with `epoch` and works out the state
+/// the last complete flush left, then discards the pages of any later,
+/// unfinished flush.
+///
+/// A flush is complete when all of the pages it says it wrote are valid.
+/// The last acknowledged flush is always complete: later flushes write
+/// only home pages past its end and the tail slot it did not use. So the
+/// log is the state of the highest complete flush `C`: home pages from 0
+/// up to the first gap, then `C`'s tail copy, if it wrote one. A valid page
+/// at or below `C`'s end after a gap, or a tail copy of `C` that does not
+/// follow the home pages, means a page that was once durable is damaged:
+/// that is corruption, an error, and nothing is discarded.
+fn scan_pages<D: BlockDevice>(device: &mut D, epoch: u64) -> Result<Scanned, WalError>
+where
+    WalError: From<D::Error>,
+{
+    let mut page = [0u8; PAGE_SIZE];
+    let mut found: Vec<Found> = Vec::new();
+    // Pages that are not blank but did not decode as this log's page in
+    // the right place: torn, foreign, or damaged.
+    let mut damaged: Vec<PageId> = Vec::new();
+    for page_id in 1..device.page_count() {
+        device.read_page(page_id, &mut page)?;
+        match decode_data_page(&page, epoch) {
+            Ok(data) if in_place(page_id, &data.meta) => found.push(Found {
+                page_id,
+                meta: data.meta,
+                payload: data.payload.to_vec(),
+            }),
+            Ok(_)
+            | Err(WalPageError::WrongEpoch { .. } | WalPageError::BadChecksum)
+            | Err(WalPageError::BadLength(_)) => damaged.push(page_id),
+            Err(_) => {}
         }
-        let candidate = &data[start..];
-        let decoded = match format {
-            WalFormat::V1 => decode_legacy_frames(candidate).next(),
-            WalFormat::V2 => decode_frames(candidate).next(),
-        };
-        matches!(decoded, Some(Ok((found, _))) if found.value() == lsn)
+    }
+
+    let max_seq = found.iter().map(|f| f.meta.seq).max().unwrap_or(0);
+    let committed = highest_complete_seq(&found);
+
+    // Home pages from stream page 0 up to the first gap.
+    let mut homes: Vec<&Found> = found
+        .iter()
+        .filter(|f| !f.meta.tail && f.meta.seq <= committed)
+        .collect();
+    homes.sort_by_key(|f| f.meta.index);
+    let full_pages = homes
+        .iter()
+        .zip(0u64..)
+        .take_while(|(f, index)| f.meta.index == *index)
+        .count() as u64;
+    if let Some(stray) = homes.get(usize::try_from(full_pages).unwrap_or(usize::MAX)) {
+        return Err(WalError::Corrupted(
+            Lsn::new(0),
+            alloc::format!(
+                "WAL page {} is damaged or missing before page {}",
+                home_page(full_pages),
+                stray.page_id
+            ),
+        ));
+    }
+
+    let tail = found
+        .iter()
+        .find(|f| f.meta.tail && f.meta.seq == committed && committed > 0);
+    if let Some(tail) = tail
+        && tail.meta.index != full_pages
+    {
+        return Err(WalError::Corrupted(
+            Lsn::new(0),
+            alloc::format!(
+                "WAL page {} is damaged or missing before the tail",
+                home_page(full_pages)
+            ),
+        ));
+    }
+    let tail_slot = tail.and_then(|t| TAIL_SLOTS.iter().position(|&slot| slot == t.page_id));
+
+    let mut stream = Vec::new();
+    for home in homes
+        .iter()
+        .take(usize::try_from(full_pages).unwrap_or(usize::MAX))
+    {
+        stream.extend_from_slice(&home.payload);
+    }
+    let tail_bytes = tail.map(|t| t.payload.clone()).unwrap_or_default();
+    stream.extend_from_slice(&tail_bytes);
+
+    // Discard what an unfinished flush left (its pages carry a higher
+    // sequence number) and every damaged page, none of which is part of
+    // the log. An older valid copy in the unused tail slot is harmless and
+    // kept: the next flush writes over it.
+    let mut discard: Vec<PageId> = found
+        .iter()
+        .filter(|f| f.meta.seq > committed)
+        .map(|f| f.page_id)
+        .chain(damaged)
+        .collect();
+    discard.sort_unstable();
+    discard.dedup();
+    let blank = [0u8; PAGE_SIZE];
+    for &page_id in &discard {
+        device.write_page(page_id, &blank)?;
+    }
+    if !discard.is_empty() {
+        device.flush()?;
+    }
+
+    Ok(Scanned {
+        stream,
+        full_pages,
+        tail: tail_bytes,
+        tail_slot,
+        max_seq,
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::wal::TransactionId;
-    use tempfile::NamedTempFile;
-    #[test]
-    fn test_open_invalid_magic_header() {
-        let temp = NamedTempFile::new().unwrap();
-        let path = temp.path().to_path_buf();
-
-        // Write invalid magic header
-        {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&path)
-                .unwrap();
-            use std::io::Write;
-            file.write_all(b"INVALID_").unwrap();
-        }
-
-        let result = WalManager::open(&path);
-        assert!(result.is_err());
-        match result {
-            Err(WalError::Corrupted(_, msg)) => {
-                assert!(msg.contains("Invalid WAL magic header"));
-            }
-            _ => panic!("Expected Corrupted error"),
-        }
-    }
-
-    #[test]
-    fn test_v2_roundtrip_crc_framing() {
-        let temp = NamedTempFile::new().unwrap();
-        let path = temp.path().to_path_buf();
-
-        let txn_id = TransactionId::new(1);
-        let records_to_log = [
-            WalRecord::Begin { txn_id },
-            WalRecord::Insert {
-                txn_id,
-                relation_name: "test".to_string(),
-                tuple_data: vec![1, 2, 3],
-            },
-            WalRecord::Commit { txn_id },
-        ];
-        {
-            let mut wal = WalManager::create(&path).unwrap();
-            for record in &records_to_log {
-                wal.log(record.clone()).unwrap();
-            }
-            wal.flush().unwrap();
-        }
-
-        // New files use the V2 magic, and each frame carries a 4-byte CRC:
-        // file = magic(8) + sum( lsn(8) + len(8) + payload + crc(4) ).
-        let raw = std::fs::read(&path).unwrap();
-        assert_eq!(&raw[..8], WAL_MAGIC_V2);
-        let expected_len: usize = 8 + records_to_log
-            .iter()
-            .map(|r| 8 + 8 + r.serialize().unwrap().len() + 4)
-            .sum::<usize>();
-        assert_eq!(raw.len(), expected_len);
-
-        // Reopen and scan: all records come back with their LSNs.
-        let mut wal = WalManager::open(&path).unwrap();
-        let records = wal.scan().unwrap();
-        assert_eq!(records.len(), 3);
-        for (i, (lsn, record)) in records.iter().enumerate() {
-            assert_eq!(*lsn, Lsn::new(i as u64 + 1));
-            assert_eq!(record, &records_to_log[i]);
-        }
-    }
-
-    #[test]
-    fn test_v2_crc_detects_corruption() {
-        let temp = NamedTempFile::new().unwrap();
-        let path = temp.path().to_path_buf();
-
-        let txn_id = TransactionId::new(1);
-        {
-            let mut wal = WalManager::create(&path).unwrap();
-            wal.log(WalRecord::Begin { txn_id }).unwrap();
-            wal.log(WalRecord::Commit { txn_id }).unwrap();
-            wal.flush().unwrap();
-        }
-
-        // Corrupt one payload byte of the FIRST frame (after magic + lsn +
-        // len): a valid frame follows it, so this is mid-log corruption.
-        {
-            let mut raw = std::fs::read(&path).unwrap();
-            let payload_offset = 8 + 8 + 8;
-            raw[payload_offset] ^= 0xFF;
-            std::fs::write(&path, &raw).unwrap();
-        }
-
-        match WalManager::open(&path) {
-            Err(WalError::Corrupted(_, msg)) => {
-                assert!(msg.contains("CRC mismatch"), "unexpected: {msg}");
-            }
-            Err(other) => panic!("expected Corrupted, got {other:?}"),
-            Ok(_) => panic!("expected Corrupted, got Ok"),
-        }
-    }
-
-    #[test]
-    fn test_v2_crc_mismatch_on_final_frame_is_truncated() {
-        // A bad CRC on the LAST frame is a torn append: it ends the log
-        // and is truncated, never misread.
-        let temp = NamedTempFile::new().unwrap();
-        let path = temp.path().to_path_buf();
-
-        let txn_id = TransactionId::new(1);
-        {
-            let mut wal = WalManager::create(&path).unwrap();
-            wal.log(WalRecord::Begin { txn_id }).unwrap();
-            wal.log(WalRecord::Commit { txn_id }).unwrap();
-            wal.flush().unwrap();
-        }
-        let mut raw = std::fs::read(&path).unwrap();
-        let first_frame_len = 8 + 8 + WalRecord::Begin { txn_id }.serialize().unwrap().len() + 4;
-        let last = raw.len() - 1;
-        raw[last] ^= 0xFF; // the final frame's CRC
-        std::fs::write(&path, &raw).unwrap();
-
-        let mut wal = WalManager::open(&path).unwrap();
-        assert_eq!(wal.current_lsn(), Lsn::new(2));
-        let records = wal.scan().unwrap();
-        assert_eq!(records.len(), 1);
-        assert!(matches!(records[0].1, WalRecord::Begin { .. }));
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().len() as usize,
-            8 + first_frame_len
-        );
-    }
-
-    /// Hand-writes a V1 (pre-v0.7) WAL file: magic `RELVAR01` followed by
-    /// legacy `[lsn:8][len:8][postcard]` frames with no CRC.
-    fn write_v1_wal(path: &std::path::Path, records: &[(u64, WalRecord)]) {
-        use std::io::Write;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(path)
-            .unwrap();
-        file.write_all(WAL_MAGIC_V1).unwrap();
-        for (lsn, record) in records {
-            let payload = record.serialize().unwrap();
-            file.write_all(&lsn.to_le_bytes()).unwrap();
-            file.write_all(&(payload.len() as u64).to_le_bytes())
-                .unwrap();
-            file.write_all(&payload).unwrap();
-        }
-    }
-
-    #[test]
-    fn test_v1_hand_written_compat() {
-        let temp = NamedTempFile::new().unwrap();
-        let path = temp.path().to_path_buf();
-
-        let txn_id = TransactionId::new(1);
-        let logged = [
-            (1u64, WalRecord::Begin { txn_id }),
-            (
-                2u64,
-                WalRecord::Insert {
-                    txn_id,
-                    relation_name: "test".to_string(),
-                    tuple_data: vec![7, 8, 9],
-                },
-            ),
-        ];
-        write_v1_wal(&path, &logged);
-
-        // V1 files open and scan without the CRC layer.
-        let mut wal = WalManager::open(&path).unwrap();
-        assert_eq!(wal.current_lsn(), Lsn::new(3));
-        let records = wal.scan().unwrap();
-        assert_eq!(records.len(), 2);
-        assert_eq!(records[0].0, Lsn::new(1));
-        assert_eq!(records[0].1, logged[0].1);
-        assert_eq!(records[1].0, Lsn::new(2));
-        assert_eq!(records[1].1, logged[1].1);
-
-        // Appending to a V1 file continues V1 framing: no CRC bytes appear,
-        // so the file never mixes layouts.
-        wal.log(WalRecord::Commit { txn_id }).unwrap();
-        wal.flush().unwrap();
-        drop(wal);
-
-        let raw = std::fs::read(&path).unwrap();
-        let commit_payload = WalRecord::Commit { txn_id }.serialize().unwrap();
-        let expected_len: usize = 8
-            + logged
-                .iter()
-                .map(|(_, r)| 8 + 8 + r.serialize().unwrap().len())
-                .sum::<usize>()
-            + (8 + 8 + commit_payload.len());
-        assert_eq!(raw.len(), expected_len);
-
-        let mut wal = WalManager::open(&path).unwrap();
-        let records = wal.scan().unwrap();
-        assert_eq!(records.len(), 3);
-        assert_eq!(records[2].0, Lsn::new(3));
-        assert!(matches!(records[2].1, WalRecord::Commit { .. }));
-    }
-
-    #[test]
-    fn test_v1_corrupt_payload_fails_scan() {
-        let temp = NamedTempFile::new().unwrap();
-        let path = temp.path().to_path_buf();
-
-        {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&path)
-                .unwrap();
-            use std::io::Write;
-
-            // Write V1 magic header
-            file.write_all(WAL_MAGIC_V1).unwrap();
-
-            // Write a validly framed record but with an un-deserializable payload
-            let lsn = 1u64;
-            let bad_payload = vec![0xFF; 20];
-            let len = bad_payload.len() as u64;
-
-            file.write_all(&lsn.to_le_bytes()).unwrap();
-            file.write_all(&len.to_le_bytes()).unwrap();
-            file.write_all(&bad_payload).unwrap();
-
-            // ...followed by a valid frame, so the bad one is mid-log
-            // corruption rather than a torn tail.
-            let good = WalRecord::Begin {
-                txn_id: TransactionId::new(2),
-            }
-            .serialize()
-            .unwrap();
-            file.write_all(&2u64.to_le_bytes()).unwrap();
-            file.write_all(&(good.len() as u64).to_le_bytes()).unwrap();
-            file.write_all(&good).unwrap();
-        }
-
-        match WalManager::open(&path) {
-            Err(WalError::Corrupted(_, msg)) => {
-                assert!(msg.contains("WAL record error"), "unexpected: {msg}");
-            }
-            _ => panic!("Expected Corrupted error from deserialization"),
-        }
-    }
-
-    #[test]
-    fn test_scan_partial_record() {
-        let temp = NamedTempFile::new().unwrap();
-        let path = temp.path().to_path_buf();
-
-        {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&path)
-                .unwrap();
-            use std::io::Write;
-
-            // Write magic header
-            file.write_all(WAL_MAGIC_V1).unwrap();
-
-            // Write partial LSN
-            file.write_all(&[1, 2, 3]).unwrap();
-        }
-
-        let mut wal = WalManager::open(&path).unwrap();
-        // Scan handles partial LSN gracefully by breaking the loop, returning Ok with empty records.
-        let result = wal.scan();
-        assert!(result.is_ok());
-        assert!(result.unwrap().is_empty());
-    }
-
-    #[test]
-    fn test_create_wal() {
-        let temp = NamedTempFile::new().unwrap();
-        let wal = WalManager::create(temp.path()).unwrap();
-
-        assert_eq!(wal.current_lsn(), Lsn::new(1));
-        assert_eq!(wal.flush_lsn(), Lsn::new(0));
-        assert!(wal.is_buffer_empty());
-    }
-
-    #[test]
-    fn test_log_appends_to_buffer() {
-        let temp = NamedTempFile::new().unwrap();
-        let mut wal = WalManager::create(temp.path()).unwrap();
-
-        let txn_id = TransactionId::new(1);
-        let record = WalRecord::Begin { txn_id };
-
-        assert!(wal.is_buffer_empty());
-
-        let lsn = wal.log(record).unwrap();
-
-        assert_eq!(lsn, Lsn::new(1));
-        assert!(!wal.is_buffer_empty());
-        assert_eq!(wal.current_lsn(), Lsn::new(2));
-    }
-
-    #[test]
-    fn test_flush_writes_to_file() {
-        let temp = NamedTempFile::new().unwrap();
-        let mut wal = WalManager::create(temp.path()).unwrap();
-
-        let txn_id = TransactionId::new(1);
-        wal.log(WalRecord::Begin { txn_id }).unwrap();
-        wal.log(WalRecord::Commit { txn_id }).unwrap();
-
-        assert!(!wal.is_buffer_empty());
-
-        wal.flush().unwrap();
-
-        assert!(wal.is_buffer_empty());
-        assert_eq!(wal.flush_lsn(), Lsn::new(2));
-    }
-
-    #[test]
-    fn test_flush_clears_buffer() {
-        let temp = NamedTempFile::new().unwrap();
-        let mut wal = WalManager::create(temp.path()).unwrap();
-
-        let txn_id = TransactionId::new(1);
-        wal.log(WalRecord::Begin { txn_id }).unwrap();
-
-        let size_before = wal.buffer_size();
-        assert!(size_before > 0);
-
-        wal.flush().unwrap();
-
-        assert_eq!(wal.buffer_size(), 0);
-    }
-
-    #[test]
-    fn test_auto_flush_on_capacity() {
-        let temp = NamedTempFile::new().unwrap();
-        let mut wal = WalManager::create(temp.path()).unwrap();
-
-        // Override buffer capacity to small size for testing
-        wal.buffer_capacity = 128;
-
-        let txn_id = TransactionId::new(1);
-
-        // Log records until auto-flush triggers
-        for _ in 0..10 {
-            wal.log(WalRecord::Begin { txn_id }).unwrap();
-        }
-
-        // Buffer should have been flushed at least once
-        // (flush_lsn > 0 indicates at least one flush occurred)
-        assert!(wal.flush_lsn().value() > 0);
-    }
-
-    #[test]
-    fn test_lsn_monotonic_after_flush() {
-        let temp = NamedTempFile::new().unwrap();
-        let mut wal = WalManager::create(temp.path()).unwrap();
-
-        let txn_id = TransactionId::new(1);
-
-        let lsn1 = wal.log(WalRecord::Begin { txn_id }).unwrap();
-        wal.flush().unwrap();
-        let lsn2 = wal.log(WalRecord::Commit { txn_id }).unwrap();
-
-        assert!(lsn2 > lsn1);
-        assert_eq!(lsn2, Lsn::new(2));
-    }
-
-    #[test]
-    fn test_open_existing_wal() {
-        let temp = NamedTempFile::new().unwrap();
-        let path = temp.path().to_path_buf();
-
-        {
-            let mut wal = WalManager::create(&path).unwrap();
-            wal.log(WalRecord::Begin {
-                txn_id: TransactionId::new(1),
-            })
-            .unwrap();
-            wal.flush().unwrap();
-        }
-
-        // Reopen
-        let wal = WalManager::open(&path).unwrap();
-        assert!(wal.current_lsn().value() > 0);
-    }
-
-    #[test]
-    fn test_scan_reads_all_records() {
-        let temp = NamedTempFile::new().unwrap();
-        let mut wal = WalManager::create(temp.path()).unwrap();
-
-        let txn_id = TransactionId::new(1);
-
-        // Log several records
-        wal.log(WalRecord::Begin { txn_id }).unwrap();
-        wal.log(WalRecord::Insert {
-            txn_id,
-            relation_name: "test".to_string(),
-            tuple_data: vec![1, 2, 3],
-        })
-        .unwrap();
-        wal.log(WalRecord::Commit { txn_id }).unwrap();
-
-        // Scan should return all records
-        let records = wal.scan().unwrap();
-
-        assert_eq!(records.len(), 3);
-        assert!(matches!(records[0].1, WalRecord::Begin { .. }));
-        assert!(matches!(records[1].1, WalRecord::Insert { .. }));
-        assert!(matches!(records[2].1, WalRecord::Commit { .. }));
-    }
-
-    #[test]
-    fn test_wal_record_length_overflow() {
-        let temp = NamedTempFile::new().unwrap();
-        let path = temp.path().to_path_buf();
-
-        // Create a WAL file with a malicious record length
-        {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&path)
-                .unwrap();
-
-            use std::io::Write; // Import Write trait
-
-            // Write magic header
-            file.write_all(WAL_MAGIC_V1).unwrap();
-
-            // Write a record: LSN=1, Len=u64::MAX
-            // On 64-bit systems, u64::MAX fits in usize, but offset + len overflows.
-            // On 32-bit systems, u64::MAX exceeds usize::MAX, so try_from fails early.
-            let lsn = 1u64;
-            let bad_len = u64::MAX;
-
-            file.write_all(&lsn.to_le_bytes()).unwrap();
-            file.write_all(&bad_len.to_le_bytes()).unwrap();
-
-            // Write a few bytes of "data"
-            file.write_all(&[1, 2, 3]).unwrap();
-        }
-
-        // The absurd length is rejected without allocating. Nothing valid
-        // follows the bad frame, so it is a torn tail: open truncates it
-        // and the scan never misreads it.
-        let mut wal = WalManager::open(&path).unwrap();
-        assert!(wal.scan().unwrap().is_empty());
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), 8);
-    }
-
-    #[test]
-    fn test_wal_record_length_overflow_mid_log_is_corruption() {
-        let temp = NamedTempFile::new().unwrap();
-        let path = temp.path().to_path_buf();
-        {
-            let mut wal = WalManager::create(&path).unwrap();
-            for id in 1..=3 {
-                wal.log(WalRecord::Begin {
-                    txn_id: TransactionId::new(id),
-                })
-                .unwrap();
-            }
-            wal.flush().unwrap();
-        }
-        // Overwrite the first frame's length with u64::MAX.
-        let mut raw = std::fs::read(&path).unwrap();
-        raw[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
-        std::fs::write(&path, &raw).unwrap();
-
-        match WalManager::open(&path) {
-            Err(WalError::Corrupted(_, msg)) => {
-                assert!(
-                    msg.contains("exceeds maximum record size"),
-                    "Unexpected error message: {msg}"
-                );
-            }
-            Err(e) => panic!("Expected WalError::Corrupted, got {e:?}"),
-            Ok(_) => panic!("Expected WalError::Corrupted, got Ok"),
-        }
-        assert_eq!(std::fs::read(&path).unwrap(), raw, "nothing truncated");
+/// Whether a decoded page sits where its fields say it belongs.
+fn in_place(page_id: PageId, meta: &PageMeta) -> bool {
+    if meta.tail {
+        TAIL_SLOTS.contains(&page_id)
+    } else {
+        page_id >= FIRST_HOME_PAGE && home_page(meta.index) == page_id
     }
 }
+
+/// The highest flush sequence number all of whose pages were found valid,
+/// or 0 if there is none (an empty log).
+fn highest_complete_seq(found: &[Found]) -> u64 {
+    let mut seqs: Vec<(u64, u32)> = found.iter().map(|f| (f.meta.seq, f.meta.count)).collect();
+    seqs.sort_unstable();
+    let mut best = 0;
+    for group in seqs.chunk_by(|a, b| a.0 == b.0) {
+        let (seq, count) = group[0];
+        let consistent = group.iter().all(|&(_, c)| c == count);
+        if consistent && u32::try_from(group.len()).is_ok_and(|n| n == count) {
+            best = best.max(seq);
+        }
+    }
+    best
+}
+
+#[cfg(test)]
+mod tests;
