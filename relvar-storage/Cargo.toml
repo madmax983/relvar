@@ -11,12 +11,12 @@ categories = ["database-implementations"]
 
 [features]
 default = ["std"]
-# `std` adds the file-backed pieces: FileBlockDevice, the WAL manager, the
-# storage manager, the JSON catalog and PersistentEngine. Without it the crate
-# is `#![no_std]` + `alloc` and provides the heap file over any `BlockDevice`
-# plus MVCC (issue #1250 moves the rest onto device traits).
+# `std` adds the file-backed pieces: FileBlockDevice, the storage manager and
+# PersistentEngine. Without it the crate is `#![no_std]` + `alloc` and
+# provides the heap file, the WAL and the catalog over any `BlockDevice`, plus
+# MVCC (issue #1250 moves the rest onto device traits).
 std = [
-    "dep:serde_json",
+    "serde_json/std",
     "serde/std",
     "thiserror/std",
     "postcard/use-std",
@@ -34,7 +34,8 @@ thiserror.workspace = true
 serde.workspace = true
 # Not the workspace spec: that pins `use-std`, which breaks no_std builds.
 postcard = { version = "1.0", default-features = false, features = ["alloc"] }
-serde_json = { workspace = true, optional = true }
+# Not the workspace spec: that pins `std`. The catalog is JSON on every target.
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
 # Fast seeded hasher for the in-memory implicit-key index (no_std-ready).
 foldhash.workspace = true
 # no_std HashMap/HashSet (crate::collections); std builds use std's.

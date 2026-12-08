@@ -242,12 +242,17 @@ fn catalog_without_constraints_still_opens() {
     build_constrained_db(dir.path());
 
     // Rewrite the catalog in the pre-constraint format: relations only.
-    let catalog_path = dir.path().join("catalog.json");
-    let text = std::fs::read_to_string(&catalog_path).unwrap();
-    let mut catalog: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let catalog_path = dir.path().join("catalog.db");
+    let stored = relvar_storage::Catalog::load(&catalog_path).unwrap();
+    let mut catalog: serde_json::Value =
+        serde_json::from_slice(&stored.to_json().unwrap()).unwrap();
     let object = catalog.as_object_mut().unwrap();
     object.retain(|field, _| field == "relations");
-    std::fs::write(&catalog_path, serde_json::to_string(&catalog).unwrap()).unwrap();
+    let rewritten = serde_json::to_vec(&catalog).unwrap();
+    relvar_storage::Catalog::from_json(&rewritten)
+        .unwrap()
+        .save(&catalog_path)
+        .unwrap();
 
     let mut db = open(dir.path());
 

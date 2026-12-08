@@ -128,11 +128,35 @@ flush with every subset of its page writes landing and one page maybe torn,
 and checks that reopening finds every earlier record and either all of the
 last flush or none of it.
 
-### Catalog
+### Catalog (`relvar_storage_core::blob`)
 
 The catalog stays JSON. `serde_json` works with `alloc` alone, so the format
-is the same on every target. Moving its storage onto a device is the next
-part of #1250.
+is the same on every target. It changes as a whole, so it is stored as one
+blob on its own `BlockDevice` (`catalog.db` on a host), replaced
+atomically:
+
+```text
+pages 0, 1 : superblocks [magic "RELVBLB1"][generation][start][len]
+             [blob crc32][superblock crc32]
+pages 2..  : blob extents: `len` bytes from page `start`
+```
+
+- A save writes the new JSON to pages the live extent does not use (before
+  it if it fits, after it otherwise) and syncs. Then it writes a superblock
+  with the next generation to the slot that does not hold the live one, and
+  syncs again.
+- A load takes the valid superblock with the highest generation and checks
+  the blob against its CRC. A torn superblock fails its own CRC, so the
+  previous one is used, and its extent was never written over.
+- The first save on a blank device writes an empty blob's superblock first.
+  So a device with data pages always has a valid superblock, and one
+  without any (and no longer than the two superblock pages) is a first save
+  that tore: an empty catalog. Data with no valid superblock, or a blob
+  that fails its CRC, is corruption.
+- This replaces the host's write-temp-file, fsync, rename and fsync-directory
+  protocol, which needed a file system.
+- The catalog records each relation's heap file by name, relative to the
+  database, instead of by absolute path. So a database directory can move.
 
 ## Consequences
 

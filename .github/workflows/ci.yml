@@ -117,8 +117,8 @@ jobs:
       # `std` without `storage` is a supported combination too.
       - name: Check relvar facade with std but no storage
         run: cargo check -p relvar --no-default-features --features std --all-targets
-      # relvar-storage without `std`: the heap file over any BlockDevice plus
-      # MVCC. The WAL, catalog and engine follow in issue #1250.
+      # relvar-storage without `std`: the heap file, the WAL and the catalog
+      # over any BlockDevice, plus MVCC. The engine follows in issue #1250.
       - name: Build relvar-storage for Cortex-M (no_std)
         run: cargo build -p relvar-storage --no-default-features --target thumbv8m.main-none-eabihf
       - name: Clippy relvar-storage for Cortex-M (no_std)

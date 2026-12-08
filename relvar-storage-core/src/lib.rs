@@ -76,3 +76,5 @@ pub mod slotted;
 pub mod device;
 
 pub mod wal_page;
+
+pub mod blob;

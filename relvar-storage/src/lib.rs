@@ -40,7 +40,9 @@
 //!
 //! ### 3. Catalog ([`storage::Catalog`])
 //! Stores metadata about relations (names, types, constraints).
-//! Currently implemented as a JSON file for simplicity, but designed to be replaced with a system relation.
+//! The catalog is a JSON document, saved atomically as one blob on its own
+//! `BlockDevice` (`catalog.db` on a host). It is designed to be replaced
+//! with a system relation.
 //!
 //! ### 4. PersistentEngine ([`PersistentEngine`])
 //! The high-level entry point that implements the `StorageEngine` trait from `relvar-core`.
@@ -141,10 +143,10 @@
 #[cfg_attr(not(feature = "std"), macro_use)]
 extern crate alloc;
 
-// The engine, the WAL manager, the storage manager and the catalog still do
-// file I/O directly, so they need `std` for now (issue #1250 lifts them onto
-// device traits). Without `std` the crate provides the heap file over any
-// `BlockDevice` plus MVCC.
+// The engine and the storage manager still do file I/O directly, so they
+// need `std` for now (issue #1250 lifts them onto device traits). Without
+// `std` the crate provides the heap file, the WAL and the catalog over any
+// `BlockDevice`, plus MVCC.
 #[cfg(feature = "std")]
 pub mod persistent_engine;
 pub mod storage;
@@ -172,6 +174,4 @@ pub use device::FileBlockDevice;
 pub use persistent_engine::PersistentEngine;
 
 // Re-export key storage types
-#[cfg(feature = "std")]
-pub use storage::{Catalog, CatalogError};
-pub use storage::{HeapError, HeapFile, Page, PageError};
+pub use storage::{Catalog, CatalogError, HeapError, HeapFile, Page, PageError};

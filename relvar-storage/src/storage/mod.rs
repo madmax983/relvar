@@ -62,14 +62,12 @@
 //! let tuples = heap.scan().unwrap();
 //! ```
 
-#[cfg(feature = "std")]
 pub(crate) mod catalog;
 pub(crate) mod heap;
 #[cfg(feature = "std")]
 pub(crate) mod manager;
 pub(crate) mod page;
 
-#[cfg(feature = "std")]
 pub use catalog::{Catalog, CatalogError, RelationMetadata};
 pub use heap::{HeapError, HeapFile};
 #[cfg(feature = "std")]
