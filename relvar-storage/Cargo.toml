@@ -11,9 +11,18 @@ categories = ["database-implementations"]
 
 [features]
 default = ["std"]
-# `std` keeps the storage layer on the standard library (v0.7 will introduce
-# a `no_std` storage HAL; until then this feature documents the requirement).
-std = ["serde/std", "thiserror/std"]
+# `std` adds the file-backed pieces: FileBlockDevice, the WAL manager, the
+# storage manager, the JSON catalog and PersistentEngine. Without it the crate
+# is `#![no_std]` + `alloc` and provides the heap file over any `BlockDevice`
+# plus MVCC (issue #1250 moves the rest onto device traits).
+std = [
+    "dep:serde_json",
+    "serde/std",
+    "thiserror/std",
+    "postcard/use-std",
+    "relvar-core/std",
+    "relvar-storage-core/std",
+]
 
 [dependencies]
 relvar-core.workspace = true
@@ -23,10 +32,13 @@ relvar-storage-core.workspace = true
 spin.workspace = true
 thiserror.workspace = true
 serde.workspace = true
-postcard.workspace = true
-serde_json.workspace = true
+# Not the workspace spec: that pins `use-std`, which breaks no_std builds.
+postcard = { version = "1.0", default-features = false, features = ["alloc"] }
+serde_json = { workspace = true, optional = true }
 # Fast seeded hasher for the in-memory implicit-key index (no_std-ready).
 foldhash.workspace = true
+# no_std HashMap/HashSet (crate::collections); std builds use std's.
+hashbrown.workspace = true
 
 [lints.cargo]
 unused_dependencies = "allow"

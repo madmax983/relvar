@@ -21,13 +21,16 @@
 //! storage references, maintaining the relational abstraction.
 
 use super::page::{PAGE_SIZE, Page, PageError, PageId};
+#[cfg(feature = "std")]
 use crate::device::FileBlockDevice;
 use crate::mvcc::{MvccError, VersionPool};
+use alloc::collections::BTreeMap;
+use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 use relvar_core::types::RelationType;
 use relvar_core::types::TupleType;
 use relvar_core::values::{Relation, ScalarValue, Tuple};
-use std::collections::BTreeMap;
-use std::sync::Arc;
 // Slotted-page types, wire formats, and codecs live in the no_std storage
 // core; the heap file only adds tuple serde and page-management policy.
 // (Private `use` items are visible to the child test modules via `::*`.)
@@ -46,6 +49,7 @@ use relvar_storage_core::slotted::{
     encode_versioned_page,
 };
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "std")]
 use std::path::Path;
 use thiserror::Error;
 
@@ -188,6 +192,14 @@ pub enum HeapError {
     },
 }
 
+/// The device a [`HeapFile`] uses when none is named: OS files with `std`,
+/// RAM without it.
+#[cfg(feature = "std")]
+pub type DefaultBlockDevice = FileBlockDevice;
+/// The device a [`HeapFile`] uses when none is named: OS files with `std`,
+/// RAM without it.
+#[cfg(not(feature = "std"))]
+pub type DefaultBlockDevice = relvar_storage_core::device::MemBlockDevice;
 /// Stores tuples in an unordered collection of slotted pages.
 ///
 /// A heap file is the primary storage structure for relation tuples. Tuples
@@ -241,7 +253,7 @@ pub enum HeapError {
 /// [`open_on_device`](Self::open_on_device).
 ///
 /// [`BlockDevice`]: relvar_storage_core::device::BlockDevice
-pub struct HeapFile<D: BlockDevice = FileBlockDevice> {
+pub struct HeapFile<D: BlockDevice = DefaultBlockDevice> {
     /// The underlying storage device for page I/O.
     device: D,
     /// The type of tuples stored in this heap file.
@@ -275,6 +287,7 @@ fn device_error<E: core::fmt::Debug>(error: E) -> HeapError {
     HeapError::Device(format!("{error:?}"))
 }
 
+#[cfg(feature = "std")]
 impl HeapFile<FileBlockDevice> {
     /// Creates a new heap file, truncating any existing file.
     ///
@@ -1609,7 +1622,7 @@ impl<D: BlockDevice> HeapFile<D> {
     /// Returns a device or page-decode error.
     pub(crate) fn undo_uncommitted_versions(
         &mut self,
-        committed: &std::collections::HashSet<crate::wal::TransactionId>,
+        committed: &crate::collections::HashSet<crate::wal::TransactionId>,
         version_pool: &mut VersionPool,
     ) -> Result<usize, HeapError> {
         let mut buffer = version_pool.acquire_buffer()?;
@@ -1739,7 +1752,7 @@ impl<D: BlockDevice> HeapFile<D> {
     pub(crate) fn gc_remove_dead_versions(
         &mut self,
         oldest_active_lsn: crate::wal::Lsn,
-        committed: &std::collections::HashSet<crate::wal::TransactionId>,
+        committed: &crate::collections::HashSet<crate::wal::TransactionId>,
         txn_pool: &crate::mvcc::TxnPool,
         version_pool: &mut VersionPool,
     ) -> Result<usize, HeapError> {
@@ -1789,7 +1802,7 @@ impl<D: BlockDevice> HeapFile<D> {
         page_id: PageId,
         page: &Page,
         oldest_active_lsn: crate::wal::Lsn,
-        committed: &std::collections::HashSet<crate::wal::TransactionId>,
+        committed: &crate::collections::HashSet<crate::wal::TransactionId>,
         txn_pool: &crate::mvcc::TxnPool,
         buffer: &mut crate::mvcc::PageWorkingSet,
     ) -> Result<usize, HeapError> {
@@ -1862,7 +1875,7 @@ impl<D: BlockDevice> HeapFile<D> {
     fn is_dead_version(
         slot: &VersionedSlotEntry,
         oldest_active_lsn: crate::wal::Lsn,
-        committed: &std::collections::HashSet<crate::wal::TransactionId>,
+        committed: &crate::collections::HashSet<crate::wal::TransactionId>,
         txn_pool: &crate::mvcc::TxnPool,
     ) -> bool {
         // A version whose creator can never commit is dead: no past,
@@ -1923,7 +1936,7 @@ impl<D: BlockDevice> HeapFile<D> {
         snapshot: &crate::mvcc::TransactionSnapshot,
         txn_pool: &crate::mvcc::TxnPool,
         version_pool: &mut VersionPool,
-        committed: &std::collections::HashSet<crate::wal::TransactionId>,
+        committed: &crate::collections::HashSet<crate::wal::TransactionId>,
     ) -> Result<Vec<Tuple>, HeapError> {
         let mut results = Vec::new();
         self.for_each_visible(snapshot, txn_pool, version_pool, committed, &mut |tuple| {
@@ -1944,7 +1957,7 @@ impl<D: BlockDevice> HeapFile<D> {
         snapshot: &crate::mvcc::TransactionSnapshot,
         txn_pool: &crate::mvcc::TxnPool,
         version_pool: &mut VersionPool,
-        committed: &std::collections::HashSet<crate::wal::TransactionId>,
+        committed: &crate::collections::HashSet<crate::wal::TransactionId>,
         visit: &mut dyn FnMut(Tuple),
     ) -> Result<(), HeapError> {
         self.for_each_visible_version(
@@ -1970,7 +1983,7 @@ impl<D: BlockDevice> HeapFile<D> {
         snapshot: &crate::mvcc::TransactionSnapshot,
         txn_pool: &crate::mvcc::TxnPool,
         version_pool: &mut VersionPool,
-        committed: &std::collections::HashSet<crate::wal::TransactionId>,
+        committed: &crate::collections::HashSet<crate::wal::TransactionId>,
         visit: &mut dyn FnMut(TupleId, Option<crate::wal::TransactionId>, Tuple),
     ) -> Result<(), HeapError> {
         // One page working buffer for the whole scan: no per-page allocation.

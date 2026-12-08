@@ -127,13 +127,35 @@
 //! ```
 
 #![warn(missing_docs)]
+// `#![no_std]` + `alloc` when the `std` feature is off, the same pattern as
+// relvar-core. Test builds keep `std` linked; the Cortex-M build in the
+// `no_std` CI job is the real proof (it has no `test` cfg).
+#![cfg_attr(not(any(feature = "std", test)), no_std)]
+// Without `std` the engine that drives MVCC, the key index and the lock shim
+// is not compiled yet, so they look unused. Remove once PersistentEngine
+// builds without `std` (issue #1250).
+#![cfg_attr(not(feature = "std"), allow(dead_code, unused_imports))]
 
+// `macro_use` brings `vec!`/`format!` in for no_std builds, so only types
+// and traits need per-file imports.
+#[cfg_attr(not(feature = "std"), macro_use)]
+extern crate alloc;
+
+// The engine, the WAL manager, the storage manager and the catalog still do
+// file I/O directly, so they need `std` for now (issue #1250 lifts them onto
+// device traits). Without `std` the crate provides the heap file over any
+// `BlockDevice` plus MVCC.
+#[cfg(feature = "std")]
 pub mod persistent_engine;
 pub mod storage;
 
 // Host block-device shims (std): FileBlockDevice implements the storage HAL's
 // BlockDevice trait over OS files. Replaces the old PageFile.
+#[cfg(feature = "std")]
 mod device;
+
+// HashMap/HashSet: std's with `std`, hashbrown's without.
+pub(crate) mod collections;
 
 // Lock abstraction: std::sync::RwLock by default, spin::RwLock without `std`.
 pub(crate) mod sync;
@@ -144,8 +166,12 @@ pub(crate) mod wal;
 // MVCC module is pub(crate) - not exposed to logical layer (TTM compliance)
 pub(crate) mod mvcc;
 
+#[cfg(feature = "std")]
 pub use device::FileBlockDevice;
+#[cfg(feature = "std")]
 pub use persistent_engine::PersistentEngine;
 
 // Re-export key storage types
-pub use storage::{Catalog, CatalogError, HeapError, HeapFile, Page, PageError};
+#[cfg(feature = "std")]
+pub use storage::{Catalog, CatalogError};
+pub use storage::{HeapError, HeapFile, Page, PageError};
