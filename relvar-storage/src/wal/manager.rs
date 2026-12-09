@@ -456,7 +456,8 @@ impl<D: BlockDevice> WalManager<D> {
     ///    header write fails its CRC, so the current header still wins.
     /// 3. The old log's pages are reclaimed: its tail slot copy is zeroed
     ///    and the device is cut back to the header and tail slots
-    ///    ([`BlockDevice::truncate`]).
+    ///    ([`BlockDevice::truncate`]). This is not synced: lost, it leaves
+    ///    only old-epoch pages, which can never read as part of the new log.
     ///
     /// # Errors
     ///
@@ -530,10 +531,11 @@ impl<D: BlockDevice> WalManager<D> {
                 .write_page(TAIL_SLOTS[old], &[0u8; PAGE_SIZE])
                 .map_err(device_error)?;
         }
+        // No sync: a crash that loses the reclaim leaves old-epoch pages,
+        // which open discards, and the next flush syncs the device anyway.
         self.device
             .truncate(FIRST_HOME_PAGE)
             .map_err(device_error)?;
-        self.device.flush().map_err(device_error)?;
         Ok(lsn)
     }
 

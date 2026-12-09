@@ -75,8 +75,9 @@ The log's epoch is the highest epoch among the valid headers. A restart:
    its CRC, so the current header still wins and the current log is
    recovered;
 3. reclaims the old log: zeroes its tail slot copy and calls
-   `BlockDevice::truncate(4)`, then syncs. Old pages carry an older epoch,
-   so they can never read as part of the new log; this only frees space.
+   `BlockDevice::truncate(4)`, without a sync of its own. Old pages carry
+   an older epoch, so they can never read as part of the new log; this
+   only frees space, and if a crash loses it, open discards those pages.
 
 The base record takes the next LSN, so LSNs never repeat. If the header
 write or its sync fails, the manager cannot tell which log is durable, so
@@ -95,7 +96,7 @@ sequenceDiagram
   E->>W: restart(Checkpoint { committed_below })
   W->>D: new epoch's page → free tail slot; flush
   W->>D: new epoch's header → other header slot; flush (commit point)
-  W->>D: zero old tail slot; truncate(4); flush
+  W->>D: zero old tail slot; truncate(4)
 ```
 
 ### `BlockDevice::truncate`
