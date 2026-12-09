@@ -49,6 +49,11 @@ flowchart TB
 
 ### Layout (`relvar_storage_core::wal_page`)
 
+> [ADR 0003](0003-wal-truncation-at-checkpoint.md) later added a second
+> header slot (magic `RELVWAL5`), moving the tail slots to pages 2 and 3
+> and the home pages to 4 and up, so a checkpoint can restart the log.
+> The layout below is the one this ADR decided.
+
 ```text
 page 0      : header [magic "RELVWAL4"][epoch u64][crc32 u32][zeros…]
 pages 1, 2  : the two tail slots
@@ -203,7 +208,7 @@ flowchart LR
   write benchmarks 15 to 32% slower than the old byte-stream WAL. With the
   tail slots, they are on par with it (see the PR for numbers). The log
   still only grows, capped at `MAX_WAL_SIZE`: truncating it at checkpoint is
-  follow-up work.
+  follow-up work, done in [ADR 0003](0003-wal-truncation-at-checkpoint.md).
 - **Flash wear.** The two tail slots take most of the writes. On flash
   without a wear-levelling layer, the board's driver should spread them.
 - **Discarding a torn tail writes zero pages** instead of truncating a file,

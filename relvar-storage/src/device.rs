@@ -129,6 +129,16 @@ impl BlockDevice for FileBlockDevice {
             .map(|metadata| metadata.len() / PAGE_SIZE as u64)
             .unwrap_or(0)
     }
+
+    fn truncate(&mut self, page_count: PageId) -> Result<(), Self::Error> {
+        // Shrink the file; never grow it (pages past the end already read
+        // as zeros). `flush` makes the new length durable.
+        let len = Self::page_offset(page_count)?;
+        if self.file.metadata()?.len() > len {
+            self.file.set_len(len)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -270,6 +280,40 @@ mod tests {
         device.read_page(5, &mut written).unwrap();
         let read_page = Page::from_bytes(5, &written).unwrap();
         assert_eq!(read_page.data(), &[0xCD; 10]);
+    }
+
+    #[test]
+    fn test_truncate_shrinks_the_file() {
+        let temp = NamedTempFile::new().unwrap();
+        let mut device = FileBlockDevice::create(temp.path()).unwrap();
+        for page_id in 0..4 {
+            device.write_page(page_id, &[0xAB; PAGE_SIZE]).unwrap();
+        }
+
+        device.truncate(1).unwrap();
+        device.flush().unwrap();
+
+        assert_eq!(device.page_count(), 1);
+        assert_eq!(
+            std::fs::metadata(temp.path()).unwrap().len(),
+            PAGE_SIZE as u64
+        );
+        let mut page = [0xFF; PAGE_SIZE];
+        device.read_page(2, &mut page).unwrap();
+        assert_eq!(page, [0u8; PAGE_SIZE]);
+        device.read_page(0, &mut page).unwrap();
+        assert_eq!(page, [0xAB; PAGE_SIZE]);
+    }
+
+    #[test]
+    fn test_truncate_never_grows_the_file() {
+        let temp = NamedTempFile::new().unwrap();
+        let mut device = FileBlockDevice::create(temp.path()).unwrap();
+        device.write_page(0, &[1; PAGE_SIZE]).unwrap();
+
+        device.truncate(8).unwrap();
+
+        assert_eq!(device.page_count(), 1);
     }
 
     #[test]

@@ -21,7 +21,6 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::pool::TxnPool;
@@ -228,7 +227,7 @@ fn test_visibility_evaluation_allocates_nothing() {
         .begin(test_txn_id(2), test_lsn(30), test_txn_id(100))
         .unwrap();
 
-    let mut committed = HashSet::new();
+    let mut committed = crate::mvcc::CommittedTxns::new();
     committed.insert(test_txn_id(1));
 
     // A spread of versions: own-write, committed, in-flight, future,

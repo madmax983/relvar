@@ -3,6 +3,7 @@
 mod abort;
 mod atomicity;
 mod basic;
+mod checkpoint;
 mod common;
 mod gc;
 mod implicit_key;

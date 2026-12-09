@@ -6,7 +6,10 @@
 //!
 //! Stateright explores every sequence (up to a depth bound) of two
 //! concurrent `RepeatableRead` transactions doing begin / insert / delete /
-//! commit / rollback, interleaved with crashes (drop + reopen). Each history
+//! commit / rollback, interleaved with checkpoints and crashes (drop +
+//! reopen). A checkpoint changes nothing the model can see; with no
+//! transaction live it truncates the WAL (ADR 0003), so later crashes
+//! recover from the truncated log. Each history
 //! is replayed on a real `PersistentEngine`, and after every step:
 //!
 //! - every live transaction reads exactly its snapshot plus its own writes
@@ -67,6 +70,7 @@ enum Action {
     Delete(usize, i64),
     Commit(usize),
     Rollback(usize),
+    Checkpoint,
     Crash,
 }
 
@@ -228,6 +232,7 @@ impl Abstract {
                 self.txns[t] = None;
                 true
             }
+            Action::Checkpoint => true,
             Action::Crash => {
                 self.txns = [None, None];
                 true
@@ -378,6 +383,10 @@ fn run(
                 .rollback_transaction(handle)
                 .map_err(|e| e.to_string())
         }
+        Action::Checkpoint => {
+            let _ = engine.suspend_transaction();
+            engine.checkpoint().map_err(|e| e.to_string())
+        }
         Action::Crash => unreachable!("crashes are handled by replay"),
     }
 }
@@ -444,6 +453,7 @@ impl Model for EngineModel {
                 actions.push(Action::Begin(t));
             }
         }
+        actions.push(Action::Checkpoint);
         actions.push(Action::Crash);
     }
 

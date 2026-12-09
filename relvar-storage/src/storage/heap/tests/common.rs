@@ -60,7 +60,7 @@ pub(crate) fn pool_with_commits(commits: &[(u64, u64)]) -> crate::mvcc::TxnPool 
 /// visibility tests exercise the real liveness derivation.
 pub(crate) struct MvccFixture {
     pub pool: crate::mvcc::TxnPool,
-    pub committed: std::collections::HashSet<crate::wal::TransactionId>,
+    pub committed: crate::mvcc::CommittedTxns,
     /// Caller-owned version pool for the pooled write path. Behind a
     /// `RefCell` so the `&self` scan helper can check out buffers.
     pub version_pool: std::cell::RefCell<crate::mvcc::VersionPool>,
@@ -70,7 +70,7 @@ impl MvccFixture {
     pub fn new() -> Self {
         Self {
             pool: crate::mvcc::TxnPool::new(16),
-            committed: std::collections::HashSet::new(),
+            committed: crate::mvcc::CommittedTxns::new(),
             version_pool: std::cell::RefCell::new(test_version_pool()),
         }
     }

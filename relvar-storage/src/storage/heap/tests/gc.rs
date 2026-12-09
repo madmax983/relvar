@@ -51,7 +51,7 @@ fn test_heap_gc_on_corrupted_page_fails() {
     let txn_pool = TxnPool::new(4);
     let result = heap.gc_remove_dead_versions(
         crate::wal::Lsn::new(100),
-        &std::collections::HashSet::new(),
+        &crate::mvcc::CommittedTxns::new(),
         &txn_pool,
         &mut vpool,
     );
@@ -85,7 +85,7 @@ fn test_gc_identifies_dead_versions() {
         .insert_tuple_versioned(&tuple, test_txn(1), &mut vpool)
         .unwrap();
 
-    let mut committed = HashSet::new();
+    let mut committed = crate::mvcc::CommittedTxns::new();
     committed.insert(test_txn(1));
 
     // T2: Delete and commit
@@ -120,7 +120,7 @@ fn test_gc_preserves_needed_versions() {
     heap.insert_tuple_versioned(&tuple, test_txn(1), &mut vpool)
         .unwrap();
 
-    let mut committed = HashSet::new();
+    let mut committed = crate::mvcc::CommittedTxns::new();
     committed.insert(test_txn(1));
 
     // Tuple has no xmax (not deleted), should be preserved. The pool is
@@ -150,7 +150,7 @@ fn test_gc_reclaims_when_oldest_active_reaches_commit_lsn() {
         .insert_tuple_versioned(&tuple, test_txn(1), &mut vpool)
         .unwrap();
 
-    let mut committed = HashSet::new();
+    let mut committed = crate::mvcc::CommittedTxns::new();
     committed.insert(test_txn(1));
 
     // T2: Delete and commit at LSN 200
@@ -187,7 +187,7 @@ fn test_gc_uncommitted_xmax_preserved() {
         .insert_tuple_versioned(&tuple, test_txn(1), &mut vpool)
         .unwrap();
 
-    let mut committed = HashSet::new();
+    let mut committed = crate::mvcc::CommittedTxns::new();
     committed.insert(test_txn(1));
 
     // T2: Delete but NOT committed
@@ -230,7 +230,7 @@ fn test_gc_multiple_tuples() {
     heap.insert_tuple_versioned(&t3, test_txn(1), &mut vpool)
         .unwrap();
 
-    let mut committed = HashSet::new();
+    let mut committed = crate::mvcc::CommittedTxns::new();
     committed.insert(test_txn(1));
 
     // Delete first two
@@ -261,7 +261,7 @@ fn test_gc_empty_heap() {
     let rel_type = create_test_relation_type();
     let mut heap = HeapFile::create(path, rel_type).unwrap();
 
-    let committed = HashSet::new();
+    let committed = crate::mvcc::CommittedTxns::new();
     let txn_pool = TxnPool::new(4);
     let oldest_active = test_lsn(100);
 
@@ -332,7 +332,7 @@ fn test_gc_counts_removed_correctly() {
             .unwrap();
     }
 
-    let mut committed = HashSet::new();
+    let mut committed = crate::mvcc::CommittedTxns::new();
     committed.insert(test_txn(1));
     committed.insert(test_txn(2));
 
@@ -361,7 +361,7 @@ fn test_gc_idempotent() {
         .insert_tuple_versioned(&tuple, test_txn(1), &mut vpool)
         .unwrap();
 
-    let mut committed = HashSet::new();
+    let mut committed = crate::mvcc::CommittedTxns::new();
     committed.insert(test_txn(1));
 
     heap.delete_tuple_versioned(tid, test_txn(2), &mut vpool)
@@ -421,7 +421,7 @@ fn test_gc_keeps_version_visible_to_live_snapshot() {
     txn_pool.begin(test_txn(2), test_lsn(30), horizon).unwrap();
     txn_pool.commit(test_txn(2), test_lsn(200)).unwrap();
 
-    let mut committed = HashSet::new();
+    let mut committed = crate::mvcc::CommittedTxns::new();
     committed.insert(test_txn(1));
     committed.insert(test_txn(2));
 

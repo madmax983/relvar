@@ -121,7 +121,8 @@ fn flushed_records_survive_reopen_and_lsns_continue() {
 #[test]
 fn small_flushes_alternate_tail_slots_and_do_not_grow_the_log() {
     let mut device = two_flushes();
-    assert_eq!(device.page_count(), 3);
+    // The two header slots and the two tail slots; no home page yet.
+    assert_eq!(device.page_count(), FIRST_HOME_PAGE);
     let first = meta_at(&mut device, TAIL_SLOTS[0]);
     let second = meta_at(&mut device, TAIL_SLOTS[1]);
     assert!(first.tail && second.tail);
@@ -132,7 +133,11 @@ fn small_flushes_alternate_tail_slots_and_do_not_grow_the_log() {
     wal.log(commit(2)).unwrap();
     wal.flush().unwrap();
     let mut device = wal.into_device();
-    assert_eq!(device.page_count(), 3, "a third small flush reuses slot 1");
+    assert_eq!(
+        device.page_count(),
+        FIRST_HOME_PAGE,
+        "a third small flush reuses slot 0"
+    );
     assert!(meta_at(&mut device, TAIL_SLOTS[0]).seq > second.seq);
     let mut wal = WalManager::open_on(device).unwrap();
     assert_eq!(wal.scan().unwrap().len(), 4);
@@ -578,9 +583,10 @@ mod file {
         }
         let mut wal = WalManager::open(temp.path()).unwrap();
         assert_eq!(wal.scan().unwrap().len(), 2);
+        // Header slot 0, header slot 1 (blank) and tail slot 0.
         assert_eq!(
             std::fs::metadata(temp.path()).unwrap().len(),
-            2 * PAGE_SIZE as u64
+            (TAIL_SLOTS[0] + 1) * PAGE_SIZE as u64
         );
     }
 
@@ -595,7 +601,9 @@ mod file {
             wal.flush().unwrap();
         }
         let raw = std::fs::read(temp.path()).unwrap();
-        std::fs::write(temp.path(), &raw[..2 * PAGE_SIZE + 100]).unwrap();
+        // Keep tail slot 0 (the first flush) and part of tail slot 1.
+        let cut = TAIL_SLOTS[1] as usize * PAGE_SIZE + 100;
+        std::fs::write(temp.path(), &raw[..cut]).unwrap();
         let mut wal = WalManager::open(temp.path()).unwrap();
         assert_eq!(wal.scan().unwrap().len(), 1);
     }

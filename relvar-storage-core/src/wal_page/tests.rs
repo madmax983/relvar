@@ -110,8 +110,9 @@ fn home_pages_follow_the_slots() {
     assert!(
         TAIL_SLOTS
             .iter()
-            .all(|&slot| slot < FIRST_HOME_PAGE && slot > 0)
+            .all(|&slot| slot < FIRST_HOME_PAGE && !HEADER_SLOTS.contains(&slot))
     );
+    assert!(HEADER_SLOTS.iter().all(|&slot| slot < TAIL_SLOTS[0]));
     assert_eq!(home_page(u64::MAX), PageId::MAX);
 }
 

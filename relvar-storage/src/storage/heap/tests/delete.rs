@@ -466,7 +466,7 @@ fn test_full_page_delete_invisible_after_commit_and_reclaimed_by_gc() {
 
     // GC reclaims the dead version: with no live snapshots, the committed
     // deleter is older than the oldest active LSN.
-    let mut committed = HashSet::new();
+    let mut committed = crate::mvcc::CommittedTxns::new();
     committed.insert(test_txn(1));
     committed.insert(test_txn(2));
     let txn_pool = pool_with_commits(&[(1, 100), (2, 200)]);

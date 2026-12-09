@@ -58,7 +58,7 @@ fn test_recovery_undo_removes_uncommitted_versions_from_index() {
         .unwrap();
     heap.check_key_index(&mut vpool).unwrap();
 
-    let committed: HashSet<_> = [test_txn(1)].into_iter().collect();
+    let committed: crate::mvcc::CommittedTxns = [test_txn(1)].into_iter().collect();
     assert_eq!(
         heap.undo_uncommitted_versions(&committed, &mut vpool)
             .unwrap(),

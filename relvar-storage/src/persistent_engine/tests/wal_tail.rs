@@ -153,9 +153,13 @@ fn test_open_rejects_corruption_followed_by_valid_flushes() {
     drop(engine);
     let path = dir.path().join("wal.log");
     let mut wal = std::fs::read(&path).unwrap();
-    assert!(wal.len() / PAGE > 4, "expected full pages after the slots");
+    let first_home = relvar_storage_core::wal_page::FIRST_HOME_PAGE as usize;
+    assert!(
+        wal.len() / PAGE > first_home + 1,
+        "expected full pages after the slots"
+    );
     // Flip a payload byte of the first full page: later flushes follow it.
-    wal[3 * PAGE + HEADER + 1] ^= 0xFF;
+    wal[first_home * PAGE + HEADER + 1] ^= 0xFF;
     std::fs::write(&path, &wal).unwrap();
 
     let result = PersistentEngine::open(dir.path());
