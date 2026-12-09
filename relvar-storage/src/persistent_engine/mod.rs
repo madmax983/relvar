@@ -141,7 +141,7 @@ pub struct PersistentEngine<P: DeviceProvider = DefaultProvider> {
     /// Active transaction table for MVCC.
     txn_pool: TxnPool,
     /// Set of committed transaction IDs for visibility checks.
-    committed_txns: HashSet<TransactionId>,
+    committed_txns: crate::mvcc::CommittedTxns,
     /// Current transaction context for operations.
     current_txn: Option<TransactionId>,
     /// Isolation bookkeeping for live transactions (read/write sets,
@@ -353,17 +353,30 @@ impl<P: DeviceProvider> PersistentEngine<P> {
         self.flush_wal()
     }
 
-    /// Performs a checkpoint to enable WAL truncation and faster recovery.
+    /// Performs a checkpoint: makes the heaps durable, reclaims dead tuple
+    /// versions and, when no transaction is live, truncates the WAL.
     ///
     /// A checkpoint:
-    /// 1. Flushes all dirty pages to disk
-    /// 2. Records the minimum LSN of active transactions
-    /// 3. Writes a checkpoint record to the WAL
-    /// 4. Allows old WAL records to be truncated
+    /// 1. Flushes the WAL, then syncs every heap file.
+    /// 2. Garbage-collects versions no snapshot can observe (in every
+    ///    relation when no transaction is live, else in the open heaps).
+    /// 3. With a transaction live, logs a checkpoint record. Recovery still
+    ///    needs the live transactions' records, so the log is kept.
+    /// 4. With none live (quiescent), truncates the WAL (ADR 0003). GC has
+    ///    then removed every version created by a transaction that never
+    ///    committed and cleared every deletion mark such a transaction left,
+    ///    so once the heaps are synced again no version on disk names a
+    ///    non-committed transaction. The committed set is compacted to "every
+    ///    id below the next transaction id", and the log is restarted with a
+    ///    single checkpoint record carrying that watermark. Recovery rebuilds
+    ///    the same committed set from it, and the next transaction id never
+    ///    goes back.
     ///
     /// # Errors
     ///
-    /// Yields an error if flushing or WAL operations fail.
+    /// Yields an error if a heap sync, garbage collection or a WAL operation
+    /// fails. A crash or error at any point leaves a database that reopens
+    /// correctly: either the old log or the truncated one is durable.
     ///
     /// # Examples
     /// ```
@@ -378,31 +391,72 @@ impl<P: DeviceProvider> PersistentEngine<P> {
         self.flush_wal()?;
 
         // Now safe to flush heap files (dirty pages to disk)
-        self.storage_manager
-            .write()
-            .map_err(|_| StorageError::Other("StorageManager lock poisoned".to_string()))?
-            .flush_heap_files()?;
-
-        // Determine minimum active LSN
-        let min_active_lsn = self.get_checkpoint_lsn();
-
-        // Log checkpoint record
-        self.log_checkpoint_record(min_active_lsn)?;
-
-        // Flush WAL to ensure checkpoint is durable
-        self.flush_wal()?;
+        self.sync_heaps()?;
 
         // Garbage collect old versions. The pool resolves each deleter's
         // commit LSN, so reclamation stays constrained by live snapshots.
+        // A quiescent checkpoint truncates the WAL, which needs every heap
+        // collected, including heaps not opened in this session.
+        let quiescent = self.txn_pool.active_count() == 0;
         let gc_lsn = self.get_checkpoint_lsn();
         let txn_pool = &self.txn_pool;
         let committed_txns = &self.committed_txns;
+        let mut storage = self
+            .storage_manager
+            .write()
+            .map_err(|_| StorageError::Other("StorageManager lock poisoned".to_string()))?;
+        if quiescent {
+            storage.garbage_collect_every_relation(gc_lsn, committed_txns, txn_pool)?;
+        } else {
+            storage.garbage_collect_versions(gc_lsn, committed_txns, txn_pool)?;
+        }
+        drop(storage);
+
+        if !quiescent {
+            // Live transactions still need their records for recovery.
+            let min_active_lsn = self.get_checkpoint_lsn();
+            self.log_checkpoint_record(min_active_lsn)?;
+            return self.flush_wal();
+        }
+        self.truncate_wal()
+    }
+
+    /// The quiescent half of [`checkpoint`](Self::checkpoint): makes GC's
+    /// page writes durable, raises the committed watermark to the next
+    /// transaction id and restarts the WAL with one checkpoint record.
+    ///
+    /// Order matters. The heaps are synced before the watermark goes into
+    /// the log: a durable watermark with a non-durable GC could count an
+    /// aborted transaction's surviving version as committed. If the restart
+    /// fails before its commit point the old log stays, and it agrees with
+    /// the compacted set on every version left on disk.
+    fn truncate_wal(&mut self) -> Result<(), StorageError> {
+        self.sync_heaps()?;
+        self.committed_txns.compact(self.next_txn_id);
+        let base = WalRecord::Checkpoint {
+            min_active_lsn: self.wal.current_lsn(),
+            dirty_pages: Default::default(),
+            committed_below: self.committed_txns.below(),
+        };
+        self.wal
+            .restart(base)
+            .map_err(|e| StorageError::Other(format!("WAL truncation error: {e}")))?;
+        Ok(())
+    }
+
+    /// Syncs every heap file to its device.
+    fn sync_heaps(&mut self) -> Result<(), StorageError> {
         self.storage_manager
             .write()
             .map_err(|_| StorageError::Other("StorageManager lock poisoned".to_string()))?
-            .garbage_collect_versions(gc_lsn, committed_txns, txn_pool)?;
+            .flush_heap_files()
+    }
 
-        Ok(())
+    /// Bytes of records in the durable WAL. A quiescent
+    /// [`checkpoint`](Self::checkpoint) brings it back down to one record.
+    #[must_use]
+    pub fn wal_bytes(&self) -> u64 {
+        self.wal.log_bytes()
     }
 
     /// Flush WAL to disk.
@@ -419,19 +473,21 @@ impl<P: DeviceProvider> PersistentEngine<P> {
             .unwrap_or_else(|| self.wal.current_lsn())
     }
 
-    /// Log checkpoint record to WAL.
+    /// Logs a checkpoint record that keeps the log (some transaction is
+    /// live). It still carries the committed watermark, which holds at any
+    /// time once a quiescent checkpoint established it.
     fn log_checkpoint_record(
         &mut self,
         min_active_lsn: crate::wal::Lsn,
     ) -> Result<(), StorageError> {
-        // Collect dirty pages logic is simplified - assume all managed files are potentially dirty
-        // A real implementation would track dirty pages in StorageManager.
-        // (`WalRecord::Checkpoint` holds a no_std hashbrown map, so the empty
-        // map is inferred from the expected type.)
+        // Dirty-page tracking is not implemented: the heaps are synced
+        // before the record is logged, so none are dirty. (The map is a
+        // no_std hashbrown map, so it is inferred from the expected type.)
         self.wal
             .log(WalRecord::Checkpoint {
                 min_active_lsn,
                 dirty_pages: Default::default(),
+                committed_below: self.committed_txns.below(),
             })
             .map_err(|e| StorageError::Other(format!("WAL checkpoint error: {}", e)))?;
         Ok(())

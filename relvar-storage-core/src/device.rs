@@ -56,6 +56,31 @@ pub trait BlockDevice {
     /// Number of pages currently addressable (highest written page id + 1,
     /// or the medium's size in pages for fixed-size media).
     fn page_count(&self) -> PageId;
+
+    /// Gives up every page at or past `page_count`: afterwards they read
+    /// as zeros, as if never written.
+    ///
+    /// A device that can shrink (a file) does so, and
+    /// [`page_count`](Self::page_count) drops to `page_count` when it was
+    /// larger. The default writes a zero page over each page in
+    /// `page_count..self.page_count()`, which works on any medium; a flash
+    /// driver should override it to erase blocks instead. Like a write, the
+    /// change is durable after the next [`flush`](Self::flush).
+    ///
+    /// The WAL calls this when a checkpoint restarts the log, to reclaim the
+    /// old log's pages.
+    ///
+    /// # Errors
+    ///
+    /// Returns the device's error if a page cannot be written or the medium
+    /// cannot be resized.
+    fn truncate(&mut self, page_count: PageId) -> Result<(), Self::Error> {
+        let zero = [0u8; PAGE_SIZE];
+        for page_id in page_count..self.page_count() {
+            self.write_page(page_id, &zero)?;
+        }
+        Ok(())
+    }
 }
 
 /// In-memory [`BlockDevice`]: a `Vec` of pages.
@@ -103,6 +128,11 @@ impl BlockDevice for MemBlockDevice {
 
     fn page_count(&self) -> PageId {
         self.pages.len() as PageId
+    }
+
+    fn truncate(&mut self, page_count: PageId) -> Result<(), Self::Error> {
+        self.pages.truncate(page_count as usize);
+        Ok(())
     }
 }
 
@@ -185,6 +215,82 @@ mod tests {
         let mut out = [0u8; PAGE_SIZE];
         device.read_page(0, &mut out).unwrap();
         assert_eq!(out, pattern(0x99));
+    }
+
+    #[test]
+    fn test_truncate_shrinks_and_reads_zeros() {
+        let mut device = MemBlockDevice::new();
+        for page_id in 0..5 {
+            device
+                .write_page(page_id, &pattern(0x40 + page_id as u8))
+                .unwrap();
+        }
+
+        device.truncate(2).unwrap();
+
+        assert_eq!(device.page_count(), 2);
+        let mut out = [0xFFu8; PAGE_SIZE];
+        device.read_page(3, &mut out).unwrap();
+        assert_eq!(out, [0u8; PAGE_SIZE]);
+        device.read_page(1, &mut out).unwrap();
+        assert_eq!(out, pattern(0x41));
+    }
+
+    #[test]
+    fn test_truncate_past_the_end_changes_nothing() {
+        let mut device = MemBlockDevice::new();
+        device.write_page(1, &pattern(0x11)).unwrap();
+
+        device.truncate(10).unwrap();
+
+        assert_eq!(device.page_count(), 2);
+    }
+
+    /// A device that keeps only the trait's required methods: the default
+    /// `truncate` zeroes the pages instead of shrinking.
+    struct FixedSize(MemBlockDevice);
+
+    impl BlockDevice for FixedSize {
+        type Error = core::convert::Infallible;
+        fn read_page(
+            &mut self,
+            page_id: PageId,
+            buf: &mut [u8; PAGE_SIZE],
+        ) -> Result<(), Self::Error> {
+            self.0.read_page(page_id, buf)
+        }
+        fn write_page(
+            &mut self,
+            page_id: PageId,
+            buf: &[u8; PAGE_SIZE],
+        ) -> Result<(), Self::Error> {
+            self.0.write_page(page_id, buf)
+        }
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            self.0.flush()
+        }
+        fn page_count(&self) -> PageId {
+            self.0.page_count()
+        }
+    }
+
+    #[test]
+    fn test_default_truncate_zeroes_pages() {
+        let mut device = FixedSize(MemBlockDevice::new());
+        for page_id in 0..4 {
+            device.write_page(page_id, &pattern(0x77)).unwrap();
+        }
+
+        device.truncate(1).unwrap();
+
+        assert_eq!(device.page_count(), 4, "a fixed-size medium keeps its size");
+        let mut out = [0xFFu8; PAGE_SIZE];
+        for page_id in 1..4 {
+            device.read_page(page_id, &mut out).unwrap();
+            assert_eq!(out, [0u8; PAGE_SIZE], "page {page_id} not zeroed");
+        }
+        device.read_page(0, &mut out).unwrap();
+        assert_eq!(out, pattern(0x77));
     }
 
     #[test]

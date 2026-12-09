@@ -6,9 +6,10 @@
 //! `docs/adr/0002-wal-on-block-device.md`.
 //!
 //! ```text
-//! page 0      : header [magic "RELVWAL4"][epoch u64 LE][crc32 u32 LE][zeros…]
-//! pages 1, 2  : the two tail slots
-//! pages 3..   : home pages; stream page k lives at page 3 + k
+//! pages 0, 1  : the two header slots
+//!               [magic "RELVWAL5"][epoch u64 LE][crc32 u32 LE][zeros…]
+//! pages 2, 3  : the two tail slots
+//! pages 4..   : home pages; stream page k lives at page 4 + k
 //!
 //! data page   : [crc32 u32][epoch u64][index u64][seq u64][count u32]
 //!               [used u32][payload: `used` bytes][zeros…]   (all LE)
@@ -24,7 +25,11 @@
 //! - `seq` numbers flush attempts, and `count` is how many pages the attempt
 //!   writes. A flush is complete when all `count` of its pages are valid.
 //! - The top bit of `used` marks a tail slot copy.
-//! - The header's CRC covers the magic and the epoch.
+//! - The header's CRC covers the magic and the epoch. The log's epoch is
+//!   the highest epoch among the valid headers. Restarting the log (WAL
+//!   truncation at checkpoint, ADR 0003) writes the new epoch's header to
+//!   the slot that does not hold the current one, so a torn header write
+//!   leaves the current header, and the log, intact.
 //! - A data page's CRC covers everything after it up to the end of the
 //!   payload, so a torn page write fails the check.
 //! - Every page carries the log's epoch. Re-creating a log bumps it, so
@@ -36,15 +41,18 @@ use crate::crc::crc32;
 use crate::page::{PAGE_SIZE, PageId};
 use thiserror::Error;
 
-/// Magic at the start of a WAL device's header page.
-pub const WAL_PAGE_MAGIC: &[u8; 8] = b"RELVWAL4";
+/// Magic at the start of a WAL device's header pages.
+pub const WAL_PAGE_MAGIC: &[u8; 8] = b"RELVWAL5";
+
+/// The device pages of the two header slots.
+pub const HEADER_SLOTS: [PageId; 2] = [0, 1];
 
 /// The device pages of the two tail slots.
-pub const TAIL_SLOTS: [PageId; 2] = [1, 2];
+pub const TAIL_SLOTS: [PageId; 2] = [2, 3];
 
 /// The device page of stream page 0; stream page `k` lives at
 /// `FIRST_HOME_PAGE + k`.
-pub const FIRST_HOME_PAGE: PageId = 3;
+pub const FIRST_HOME_PAGE: PageId = 4;
 
 /// Bytes of the fixed fields at the start of a data page.
 pub const DATA_PAGE_HEADER: usize = 36;

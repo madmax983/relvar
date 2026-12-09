@@ -7,7 +7,7 @@
 //!
 //! It abstracts the physical storage details from the transaction management layer.
 
-use crate::collections::{HashMap, HashSet};
+use crate::collections::HashMap;
 use crate::mvcc::{DEFAULT_VERSION_POOL_CAPACITY, TransactionSnapshot, TxnPool, VersionPool};
 use crate::provider::{CATALOG_DEVICE, DefaultProvider, DeviceProvider};
 use crate::storage::{Catalog, CatalogError, HeapError, HeapFile};
@@ -310,7 +310,7 @@ impl<P: DeviceProvider> StorageManager<P> {
         name: &str,
         snapshot: &TransactionSnapshot,
         pool: &crate::mvcc::TxnPool,
-        committed_txns: &HashSet<TransactionId>,
+        committed_txns: &crate::mvcc::CommittedTxns,
     ) -> Result<Relation, StorageError> {
         // Get metadata
         let metadata = self
@@ -451,7 +451,7 @@ impl<P: DeviceProvider> StorageManager<P> {
         name: &str,
         snapshot: &TransactionSnapshot,
         pool: &TxnPool,
-        committed_txns: &HashSet<TransactionId>,
+        committed_txns: &crate::mvcc::CommittedTxns,
     ) -> Result<Vec<VisibleVersion>, StorageError> {
         let heap_file = Self::get_or_open_heap_file(
             &mut self.provider,
@@ -529,7 +529,7 @@ impl<P: DeviceProvider> StorageManager<P> {
     /// Returns the number of version slots changed.
     pub(crate) fn undo_uncommitted_versions(
         &mut self,
-        committed: &HashSet<TransactionId>,
+        committed: &crate::mvcc::CommittedTxns,
     ) -> Result<usize, StorageError> {
         let mut changed = 0;
         for name in self.catalog.list_relations() {
@@ -566,7 +566,7 @@ impl<P: DeviceProvider> StorageManager<P> {
     pub fn garbage_collect_versions(
         &mut self,
         gc_lsn: crate::wal::Lsn,
-        committed_txns: &HashSet<TransactionId>,
+        committed_txns: &crate::mvcc::CommittedTxns,
         txn_pool: &TxnPool,
     ) -> Result<(), StorageError> {
         let version_pool = &mut self.version_pool;
@@ -575,6 +575,32 @@ impl<P: DeviceProvider> StorageManager<P> {
                 .gc_remove_dead_versions(gc_lsn, committed_txns, txn_pool, version_pool)
                 // Keep MVCC exhaustion typed (never downgraded to `Other`):
                 // callers can match on it and retry after commit/abort.
+                .map_err(Self::convert_heap_error)?;
+        }
+        Ok(())
+    }
+
+    /// [`garbage_collect_versions`](Self::garbage_collect_versions) over
+    /// every relation in the catalog, opening heaps that are not open yet.
+    ///
+    /// A quiescent checkpoint needs every heap collected before it raises
+    /// the committed watermark (ADR 0003): a heap that was never opened in
+    /// this session can still hold an aborted transaction's versions.
+    pub(crate) fn garbage_collect_every_relation(
+        &mut self,
+        gc_lsn: crate::wal::Lsn,
+        committed_txns: &crate::mvcc::CommittedTxns,
+        txn_pool: &TxnPool,
+    ) -> Result<(), StorageError> {
+        for name in self.catalog.list_relations() {
+            let heap_file = Self::get_or_open_heap_file(
+                &mut self.provider,
+                &self.catalog,
+                &mut self.heap_files,
+                &name,
+            )?;
+            heap_file
+                .gc_remove_dead_versions(gc_lsn, committed_txns, txn_pool, &mut self.version_pool)
                 .map_err(Self::convert_heap_error)?;
         }
         Ok(())
@@ -617,8 +643,8 @@ mod tests {
         (pool, snapshot)
     }
 
-    fn committed_set() -> HashSet<TransactionId> {
-        let mut s = HashSet::new();
+    fn committed_set() -> crate::mvcc::CommittedTxns {
+        let mut s = crate::mvcc::CommittedTxns::new();
         s.insert(TransactionId::new(1));
         s
     }

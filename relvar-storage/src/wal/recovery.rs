@@ -32,6 +32,7 @@ use super::error::WalError;
 use super::manager::WalManager;
 use super::{Lsn, TransactionId};
 use crate::collections::{HashMap, HashSet};
+use crate::mvcc::CommittedTxns;
 use alloc::string::String;
 use alloc::vec::Vec;
 use relvar_storage_core::device::BlockDevice;
@@ -47,6 +48,9 @@ pub struct AnalysisResult {
     pub records: Vec<(Lsn, WalRecord)>,
     /// Last checkpoint LSN (if any).
     pub last_checkpoint_lsn: Option<Lsn>,
+    /// The highest watermark a checkpoint record carries: every
+    /// transaction below it committed or left nothing on disk (ADR 0003).
+    pub committed_below: TransactionId,
 }
 
 /// Performs the analysis pass on the WAL.
@@ -64,6 +68,7 @@ pub fn analyze<D: BlockDevice>(wal: &mut WalManager<D>) -> Result<AnalysisResult
     let mut committed = HashSet::new();
     let mut aborted = HashSet::new();
     let mut last_checkpoint_lsn = None;
+    let mut committed_below = TransactionId::new(0);
 
     // Analyze each record to determine transaction states
     for (lsn, record) in &records {
@@ -74,8 +79,12 @@ pub fn analyze<D: BlockDevice>(wal: &mut WalManager<D>) -> Result<AnalysisResult
             WalRecord::Abort { txn_id } => {
                 aborted.insert(*txn_id);
             }
-            WalRecord::Checkpoint { .. } => {
+            WalRecord::Checkpoint {
+                committed_below: below,
+                ..
+            } => {
                 last_checkpoint_lsn = Some(*lsn);
+                committed_below = committed_below.max(*below);
             }
             _ => {
                 // Begin, Insert, Delete, PageWrite - just record them
@@ -88,6 +97,7 @@ pub fn analyze<D: BlockDevice>(wal: &mut WalManager<D>) -> Result<AnalysisResult
         aborted,
         records,
         last_checkpoint_lsn,
+        committed_below,
     })
 }
 
@@ -103,8 +113,9 @@ pub struct UncommittedInsert {
 /// Result of recovery process.
 #[derive(Debug)]
 pub struct RecoveryResult {
-    /// Set of committed transaction IDs (for MVCC visibility).
-    pub committed_txns: HashSet<TransactionId>,
+    /// The committed transactions (for MVCC visibility): the Commit
+    /// records, plus every id below the last checkpoint's watermark.
+    pub committed_txns: CommittedTxns,
     /// List of uncommitted inserts that need to be undone.
     pub uncommitted_inserts: Vec<UncommittedInsert>,
     /// Maximum transaction ID seen in the WAL.
@@ -155,6 +166,13 @@ pub fn recover<D: BlockDevice>(wal: &mut WalManager<D>) -> Result<RecoveryResult
         max_txn_id = max_txn_id.max(*txn_id);
     }
 
+    // A truncated log no longer holds the records of the transactions
+    // below the checkpoint's watermark, but their ids were handed out:
+    // never reuse them.
+    if let Some(below_watermark) = analysis.committed_below.value().checked_sub(1) {
+        max_txn_id = max_txn_id.max(TransactionId::new(below_watermark));
+    }
+
     // Collect uncommitted inserts
     let mut uncommitted_inserts = Vec::new();
 
@@ -174,7 +192,11 @@ pub fn recover<D: BlockDevice>(wal: &mut WalManager<D>) -> Result<RecoveryResult
     }
 
     Ok(RecoveryResult {
-        committed_txns: analysis.committed,
+        committed_txns: {
+            let mut committed = CommittedTxns::from(analysis.committed);
+            committed.compact(analysis.committed_below);
+            committed
+        },
         uncommitted_inserts,
         max_txn_id,
         crashed_txns: active_txns,
@@ -184,6 +206,7 @@ pub fn recover<D: BlockDevice>(wal: &mut WalManager<D>) -> Result<RecoveryResult
 #[cfg(test)]
 mod tests {
     use super::*;
+    use relvar_storage_core::device::MemBlockDevice;
     use tempfile::NamedTempFile;
 
     #[test]
@@ -306,7 +329,7 @@ mod tests {
         let result = recover(&mut wal).unwrap();
 
         // All should be in committed set
-        assert_eq!(result.committed_txns.len(), 3);
+        assert_eq!(result.committed_txns.listed(), 3);
         assert!(result.committed_txns.contains(&txn1));
         assert!(result.committed_txns.contains(&txn2));
         assert!(result.committed_txns.contains(&txn3));
@@ -404,5 +427,55 @@ mod tests {
 
         // Aborted transaction should NOT be in committed set
         assert!(!result.committed_txns.contains(&txn1));
+    }
+
+    fn checkpoint(below: u64) -> WalRecord {
+        WalRecord::Checkpoint {
+            min_active_lsn: Lsn::new(0),
+            dirty_pages: Default::default(),
+            committed_below: TransactionId::new(below),
+        }
+    }
+
+    /// A truncated log starts with a checkpoint: every id below its
+    /// watermark counts as committed, and none of them is handed out again.
+    #[test]
+    fn test_recovery_from_a_truncated_log() {
+        let mut wal = WalManager::create_on(MemBlockDevice::new()).unwrap();
+        wal.restart(checkpoint(10)).unwrap();
+        let txn = TransactionId::new(10);
+        wal.log(WalRecord::Begin { txn_id: txn }).unwrap();
+        wal.log(WalRecord::Commit { txn_id: txn }).unwrap();
+
+        let result = recover(&mut wal).unwrap();
+
+        for id in 1..=10 {
+            assert!(result.committed_txns.contains(&TransactionId::new(id)));
+        }
+        assert!(!result.committed_txns.contains(&TransactionId::new(11)));
+        assert_eq!(result.max_txn_id, TransactionId::new(10));
+        assert_eq!(result.committed_txns.listed(), 1);
+    }
+
+    #[test]
+    fn test_recovery_watermark_alone_seeds_the_next_id() {
+        let mut wal = WalManager::create_on(MemBlockDevice::new()).unwrap();
+        wal.restart(checkpoint(42)).unwrap();
+
+        let result = recover(&mut wal).unwrap();
+
+        assert_eq!(result.max_txn_id, TransactionId::new(41));
+        assert!(result.crashed_txns.is_empty());
+    }
+
+    #[test]
+    fn test_recovery_keeps_the_highest_watermark() {
+        let mut wal = WalManager::create_on(MemBlockDevice::new()).unwrap();
+        wal.log(checkpoint(8)).unwrap();
+        wal.log(checkpoint(5)).unwrap();
+
+        let result = recover(&mut wal).unwrap();
+
+        assert_eq!(result.committed_txns.below(), TransactionId::new(8));
     }
 }

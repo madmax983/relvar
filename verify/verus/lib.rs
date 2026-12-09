@@ -23,3 +23,4 @@ pub mod database;
 pub mod expr;
 pub mod mvcc;
 pub mod scalar;
+pub mod wal;

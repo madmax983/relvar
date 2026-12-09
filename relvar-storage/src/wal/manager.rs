@@ -13,6 +13,10 @@
 //! has its own CRC and names its flush and that flush's page count, so a
 //! crash mid-flush is detected and discarded on open
 //! ([`relvar_storage_core::wal_page`] has the layout).
+//!
+//! A checkpoint truncates the log with [`WalManager::restart`]: a new log
+//! under a new epoch, holding one record, replaces the old one in a single
+//! header write (ADR 0003).
 
 use super::error::WalError;
 use super::{Lsn, WalRecord, decode_frames, encode_frame};
@@ -23,8 +27,8 @@ use relvar_storage_core::device::BlockDevice;
 use relvar_storage_core::page::{PAGE_SIZE, PageId};
 use relvar_storage_core::wal::WalError as CoreWalError;
 use relvar_storage_core::wal_page::{
-    DATA_PAGE_CAPACITY, FIRST_HOME_PAGE, PageMeta, TAIL_SLOTS, WAL_PAGE_MAGIC, WalPageError,
-    decode_data_page, decode_header, encode_data_page, encode_header, home_page,
+    DATA_PAGE_CAPACITY, FIRST_HOME_PAGE, HEADER_SLOTS, PageMeta, TAIL_SLOTS, WAL_PAGE_MAGIC,
+    WalPageError, decode_data_page, decode_header, encode_data_page, encode_header, home_page,
 };
 #[cfg(feature = "std")]
 use std::path::Path;
@@ -83,6 +87,19 @@ pub struct WalManager<D: BlockDevice = DefaultBlockDevice> {
     /// This log's epoch: every page it writes carries it, so pages from an
     /// older log on the same device never read as part of this one.
     epoch: u64,
+
+    /// Which of [`HEADER_SLOTS`] holds this log's header. A restart writes
+    /// the new header to the other one.
+    header_slot: usize,
+
+    /// The highest epoch found anywhere on the device (or written by this
+    /// manager): a restart's new epoch is above it.
+    highest_epoch: u64,
+
+    /// Set when a restart failed while writing its header: the device may
+    /// hold either log, so every operation fails until the device is
+    /// reopened.
+    indeterminate: bool,
 
     /// Stream pages that are full and written to their home pages; the
     /// tail is stream page `full_pages`.
@@ -148,6 +165,8 @@ struct Scanned {
     tail_slot: Option<usize>,
     /// The highest flush sequence number on the device.
     max_seq: u64,
+    /// The highest epoch on the device, in any page, valid or not.
+    highest_epoch: u64,
 }
 
 impl<D: BlockDevice> WalManager<D> {
@@ -162,14 +181,20 @@ impl<D: BlockDevice> WalManager<D> {
     /// Returns the device's error if the header cannot be written durably.
     pub fn create_on(mut device: D) -> Result<Self, WalError> {
         let epoch = highest_epoch_on(&mut device)?.wrapping_add(1).max(1);
+        // The other header slot may hold an older log's header: its epoch
+        // is lower, so this one wins.
         device
-            .write_page(0, &encode_header(epoch))
+            .write_page(HEADER_SLOTS[0], &encode_header(epoch))
             .map_err(device_error)?;
         device.flush().map_err(device_error)?;
         Ok(Self::with_state(
             device,
             epoch,
-            Scanned::default(),
+            0,
+            Scanned {
+                highest_epoch: epoch,
+                ..Scanned::default()
+            },
             Lsn::new(0),
         ))
     }
@@ -198,32 +223,14 @@ impl<D: BlockDevice> WalManager<D> {
             return Err(WalError::TooLarge(log_bytes, MAX_WAL_SIZE));
         }
 
-        let mut page = [0u8; PAGE_SIZE];
-        device.read_page(0, &mut page).map_err(device_error)?;
-        if device.page_count() == 0 && is_torn_header(&page) {
-            // Not even a whole header page, and what is there is the start
-            // of one: `create_on` crashed first.
-            return Self::create_on(device);
-        }
-        let epoch = match decode_header(&page) {
-            Ok(epoch) => epoch,
-            Err(WalPageError::Blank | WalPageError::BadChecksum) if device.page_count() <= 1 => {
-                // Torn header: `create_on` crashed before its header was
-                // durable, so no record was ever written.
+        let (header_slot, epoch) = match read_headers(&mut device)? {
+            Headers::Valid { slot, epoch } => (slot, epoch),
+            Headers::TornCreation => {
+                // `create_on` crashed before its header was durable, so no
+                // record was ever written.
                 return Self::create_on(device);
             }
-            Err(WalPageError::BadMagic) => {
-                return Err(WalError::Corrupted(
-                    Lsn::new(0),
-                    "Invalid WAL magic header".to_string(),
-                ));
-            }
-            Err(error) => {
-                return Err(WalError::Corrupted(
-                    Lsn::new(0),
-                    alloc::format!("WAL header: {error}"),
-                ));
-            }
+            Headers::Invalid(error) => return Err(error),
         };
 
         let scanned = scan_pages(&mut device, epoch)?;
@@ -236,13 +243,28 @@ impl<D: BlockDevice> WalManager<D> {
             last_lsn = lsn;
         }
 
-        Ok(Self::with_state(device, epoch, scanned, last_lsn))
+        Ok(Self::with_state(
+            device,
+            epoch,
+            header_slot,
+            scanned,
+            last_lsn,
+        ))
     }
 
-    fn with_state(device: D, epoch: u64, scanned: Scanned, last_lsn: Lsn) -> Self {
+    fn with_state(
+        device: D,
+        epoch: u64,
+        header_slot: usize,
+        scanned: Scanned,
+        last_lsn: Lsn,
+    ) -> Self {
         Self {
             device,
             epoch,
+            header_slot,
+            highest_epoch: scanned.highest_epoch.max(epoch),
+            indeterminate: false,
             full_pages: scanned.full_pages,
             tail: scanned.tail,
             tail_slot: scanned.tail_slot,
@@ -287,6 +309,10 @@ impl<D: BlockDevice> WalManager<D> {
                 return Err(WalError::Device("injected WAL log failure".to_string()));
             }
             self.fail_log_in = Some(n - 1);
+        }
+
+        if self.indeterminate {
+            return Err(WalError::Indeterminate);
         }
 
         let lsn = self.current_lsn;
@@ -345,6 +371,9 @@ impl<D: BlockDevice> WalManager<D> {
             self.fail_flush_in = Some(n - 1);
         }
 
+        if self.indeterminate {
+            return Err(WalError::Indeterminate);
+        }
         if self.buffer.is_empty() {
             return Ok(());
         }
@@ -404,6 +433,117 @@ impl<D: BlockDevice> WalManager<D> {
         self.buffer.clear();
 
         Ok(())
+    }
+
+    /// Truncates the log: replaces it with a new log whose only record is
+    /// `base`, and returns `base`'s LSN.
+    ///
+    /// Every record logged so far is dropped, including any still in the
+    /// buffer, so `base` must carry whatever recovery needs from them (the
+    /// engine's checkpoint record carries the committed-transaction
+    /// watermark). LSNs continue: `base` gets the next one, so they never
+    /// repeat across a restart.
+    ///
+    /// The switch is crash-atomic (ADR 0003, Verus model in
+    /// `verify/verus/wal.rs`):
+    ///
+    /// 1. `base`'s page, under a new epoch above every epoch on the device,
+    ///    goes to the tail slot the current log does not use, and the device
+    ///    is synced. The current log is untouched, so a crash recovers it.
+    /// 2. A header with the new epoch goes to the header slot the current
+    ///    log does not use, and the device is synced. This is the commit
+    ///    point: the highest valid header's epoch names the log. A torn
+    ///    header write fails its CRC, so the current header still wins.
+    /// 3. The old log's pages are reclaimed: its tail slot copy is zeroed
+    ///    and the device is cut back to the header and tail slots
+    ///    ([`BlockDevice::truncate`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns `WalError::RestartRecordTooLarge` if `base` does not fit in
+    /// one page, and `WalError::Record` if it cannot be encoded; nothing is
+    /// changed then. Returns the device's error if a write or sync fails:
+    /// before the commit point the current log stays in place; if the header
+    /// write or its sync fails, the manager becomes
+    /// [`Indeterminate`](WalError::Indeterminate) and must be reopened; if
+    /// reclaiming fails, the new log is already in place.
+    pub fn restart(&mut self, base: WalRecord) -> Result<Lsn, WalError> {
+        if self.indeterminate {
+            return Err(WalError::Indeterminate);
+        }
+        let lsn = self.current_lsn;
+        let frame = encode_frame(lsn, &base).map_err(|e| map_frame_error(lsn, e))?;
+        // The new log is one partly filled page: its tail.
+        if frame.len() >= DATA_PAGE_CAPACITY {
+            return Err(WalError::RestartRecordTooLarge(frame.len()));
+        }
+        let epoch = self
+            .highest_epoch
+            .checked_add(1)
+            .ok_or_else(|| WalError::Corrupted(lsn, "WAL epoch overflow".to_string()))?;
+        // Never reuse this epoch, even if the restart fails below.
+        self.highest_epoch = epoch;
+
+        // 1. The new log's page, in the tail slot the current log does not use.
+        let slot = self.tail_slot.map_or(0, |current| 1 - current);
+        let meta = PageMeta {
+            epoch,
+            index: 0,
+            seq: 1,
+            count: 1,
+            tail: true,
+        };
+        let page =
+            encode_data_page(&meta, &frame).map_err(|e| WalError::Corrupted(lsn, e.to_string()))?;
+        self.device
+            .write_page(TAIL_SLOTS[slot], &page)
+            .map_err(device_error)?;
+        self.device.flush().map_err(device_error)?;
+
+        // 2. The commit point: the new epoch's header in the other slot.
+        let header_slot = 1 - self.header_slot;
+        let switched = self
+            .device
+            .write_page(HEADER_SLOTS[header_slot], &encode_header(epoch))
+            .and_then(|()| self.device.flush());
+        if let Err(error) = switched {
+            self.indeterminate = true;
+            return Err(device_error(error));
+        }
+
+        let old_tail_slot = self.tail_slot;
+        self.epoch = epoch;
+        self.header_slot = header_slot;
+        self.full_pages = 0;
+        self.tail = frame;
+        self.tail_slot = Some(slot);
+        self.next_seq = 2;
+        self.buffer.clear();
+        self.current_lsn = lsn.next();
+        self.flush_lsn = lsn;
+
+        // 3. Reclaim the old log's pages. They carry an older epoch, so
+        // they could never read as part of the new log; this only frees
+        // the space.
+        if let Some(old) = old_tail_slot {
+            self.device
+                .write_page(TAIL_SLOTS[old], &[0u8; PAGE_SIZE])
+                .map_err(device_error)?;
+        }
+        self.device
+            .truncate(FIRST_HOME_PAGE)
+            .map_err(device_error)?;
+        self.device.flush().map_err(device_error)?;
+        Ok(lsn)
+    }
+
+    /// Bytes of record frames in the durable log (not counting the
+    /// buffer). A restart brings it back down to one record.
+    #[must_use]
+    pub fn log_bytes(&self) -> u64 {
+        self.full_pages
+            .saturating_mul(DATA_PAGE_CAPACITY as u64)
+            .saturating_add(self.tail.len() as u64)
     }
 
     /// Gives back the block device, dropping records still in the buffer.
@@ -532,6 +672,68 @@ impl WalManager<crate::device::FileBlockDevice> {
     }
 }
 
+/// What the two header slots say.
+enum Headers {
+    /// The valid header with the highest epoch.
+    Valid {
+        /// Its slot in [`HEADER_SLOTS`].
+        slot: usize,
+        /// The log's epoch.
+        epoch: u64,
+    },
+    /// No valid header and nothing else on the device: `create_on` crashed
+    /// before its header was durable.
+    TornCreation,
+    /// No valid header, but the device is not a torn creation.
+    Invalid(WalError),
+}
+
+/// Reads both header slots and picks the log's header: the valid one with
+/// the highest epoch. A restart writes the new header to the slot the
+/// current one does not use, so a torn header write leaves the current
+/// header valid, and it still wins.
+fn read_headers<D: BlockDevice>(device: &mut D) -> Result<Headers, WalError> {
+    let mut first = [0u8; PAGE_SIZE];
+    let mut second = [0u8; PAGE_SIZE];
+    device
+        .read_page(HEADER_SLOTS[0], &mut first)
+        .map_err(device_error)?;
+    device
+        .read_page(HEADER_SLOTS[1], &mut second)
+        .map_err(device_error)?;
+    let decoded = [decode_header(&first), decode_header(&second)];
+    let best = decoded
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, header)| header.as_ref().ok().map(|&epoch| (slot, epoch)))
+        .max_by_key(|&(_, epoch)| epoch);
+    if let Some((slot, epoch)) = best {
+        return Ok(Headers::Valid { slot, epoch });
+    }
+
+    // `create_on` writes only the first slot, so a crash during it leaves
+    // at most that one page: blank, the start of a header, or torn.
+    let only_first = device.page_count() <= 1;
+    if device.page_count() == 0 && is_torn_header(&first) {
+        return Ok(Headers::TornCreation);
+    }
+    let first_error = match decoded[0] {
+        Ok(epoch) => return Ok(Headers::Valid { slot: 0, epoch }),
+        Err(error) => error,
+    };
+    Ok(match first_error {
+        WalPageError::Blank | WalPageError::BadChecksum if only_first => Headers::TornCreation,
+        WalPageError::BadMagic => Headers::Invalid(WalError::Corrupted(
+            Lsn::new(0),
+            "Invalid WAL magic header".to_string(),
+        )),
+        error => Headers::Invalid(WalError::Corrupted(
+            Lsn::new(0),
+            alloc::format!("WAL header: {error}"),
+        )),
+    })
+}
+
 /// Whether `page` is the start of a header page followed by nothing: a
 /// header write that tore before it finished.
 fn is_torn_header(page: &[u8; PAGE_SIZE]) -> bool {
@@ -552,16 +754,21 @@ fn highest_epoch_on<D: BlockDevice>(device: &mut D) -> Result<u64, WalError> {
     let mut highest = 0;
     for page_id in 0..device.page_count() {
         device.read_page(page_id, &mut page).map_err(device_error)?;
-        let epoch = if page_id == 0 {
-            decode_header(&page).unwrap_or(0)
-        } else {
-            let mut field = [0u8; 8];
-            field.copy_from_slice(&page[4..12]);
-            u64::from_le_bytes(field)
-        };
-        highest = highest.max(epoch);
+        highest = highest.max(raw_epoch(page_id, &page));
     }
     Ok(highest)
+}
+
+/// The epoch a page carries, without checking its CRC: a header's (0 when
+/// it does not decode), or a data page's epoch field.
+fn raw_epoch(page_id: PageId, page: &[u8; PAGE_SIZE]) -> u64 {
+    if HEADER_SLOTS.contains(&page_id) {
+        decode_header(page).unwrap_or(0)
+    } else {
+        let mut field = [0u8; 8];
+        field.copy_from_slice(&page[4..12]);
+        u64::from_le_bytes(field)
+    }
 }
 
 /// A valid data page found on the device.
@@ -592,8 +799,10 @@ fn scan_pages<D: BlockDevice>(device: &mut D, epoch: u64) -> Result<Scanned, Wal
     // Pages that are not blank but did not decode as this log's page in
     // the right place: torn, foreign, or damaged.
     let mut damaged: Vec<PageId> = Vec::new();
-    for page_id in 1..device.page_count() {
+    let mut highest_epoch = epoch;
+    for page_id in TAIL_SLOTS[0]..device.page_count() {
         device.read_page(page_id, &mut page).map_err(device_error)?;
+        highest_epoch = highest_epoch.max(raw_epoch(page_id, &page));
         match decode_data_page(&page, epoch) {
             Ok(data) if in_place(page_id, &data.meta) => found.push(Found {
                 page_id,
@@ -684,6 +893,7 @@ fn scan_pages<D: BlockDevice>(device: &mut D, epoch: u64) -> Result<Scanned, Wal
         tail: tail_bytes,
         tail_slot,
         max_seq,
+        highest_epoch,
     })
 }
 
@@ -714,3 +924,6 @@ fn highest_complete_seq(found: &[Found]) -> u64 {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod restart_tests;

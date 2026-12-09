@@ -89,6 +89,10 @@ impl BlockDevice for SharedMemDevice {
     fn page_count(&self) -> PageId {
         self.0.lock().page_count()
     }
+
+    fn truncate(&mut self, page_count: PageId) -> Result<(), Self::Error> {
+        self.0.lock().truncate(page_count)
+    }
 }
 
 /// Devices kept in memory: for tests, and for boards that run the engine

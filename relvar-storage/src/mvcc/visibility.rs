@@ -8,7 +8,6 @@
 //! Visibility is an internal storage-layer mechanism (Physical Data
 //! Independence). The logical layer never sees versions or snapshots.
 
-use crate::collections::HashSet;
 use crate::mvcc::{TransactionSnapshot, TxnPool};
 use crate::wal::TransactionId;
 
@@ -29,7 +28,7 @@ pub fn is_visible(
     version: &VersionMetadata,
     snapshot: &TransactionSnapshot,
     pool: &TxnPool,
-    committed: &HashSet<TransactionId>,
+    committed: &crate::mvcc::CommittedTxns,
 ) -> bool {
     if !is_created_visible(version, snapshot, pool, committed) {
         return false;
@@ -45,7 +44,7 @@ pub(crate) fn is_created_visible(
     version: &VersionMetadata,
     snapshot: &TransactionSnapshot,
     pool: &TxnPool,
-    committed: &HashSet<TransactionId>,
+    committed: &crate::mvcc::CommittedTxns,
 ) -> bool {
     // Own writes are always visible to the writing transaction.
     if version.xmin == snapshot.txn_id {
@@ -74,7 +73,7 @@ fn is_deletion_invisible(
     version: &VersionMetadata,
     snapshot: &TransactionSnapshot,
     pool: &TxnPool,
-    committed: &HashSet<TransactionId>,
+    committed: &crate::mvcc::CommittedTxns,
 ) -> bool {
     let Some(xmax) = version.xmax else {
         return true;
@@ -131,14 +130,14 @@ mod tests {
     /// Test fixture: a bounded pool plus the engine's committed set.
     struct Fixture {
         pool: TxnPool,
-        committed: HashSet<TransactionId>,
+        committed: crate::mvcc::CommittedTxns,
     }
 
     impl Fixture {
         fn new() -> Self {
             Self {
                 pool: TxnPool::new(16),
-                committed: HashSet::new(),
+                committed: crate::mvcc::CommittedTxns::new(),
             }
         }
 

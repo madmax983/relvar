@@ -10,6 +10,7 @@ use relvar_core::tuple;
 use relvar_core::types::{RelationType, ScalarType, TupleType};
 use relvar_core::values::Relation;
 use relvar_storage::persistent_engine::PersistentEngine;
+use relvar_storage::provider::MemProvider;
 use tempfile::TempDir;
 
 fn create_test_relation_type() -> RelationType {
@@ -128,6 +129,48 @@ fn bench_checkpoint(c: &mut Criterion) {
     });
 }
 
+/// Benchmark reopening a database whose WAL holds 300 commits, with and
+/// without a checkpoint before the reopen. A quiescent checkpoint truncates
+/// the WAL (ADR 0003), so recovery reads one record instead of every
+/// commit's. In memory, so the numbers are recovery's CPU cost, not fsync.
+fn bench_reopen_after_checkpoint(c: &mut Criterion) {
+    let mut group = c.benchmark_group("mvcc_reopen_after_300_commits");
+    for checkpoint in [false, true] {
+        let name = if checkpoint {
+            "checkpointed"
+        } else {
+            "full_log"
+        };
+        group.bench_function(name, |b| {
+            b.iter_batched(
+                || {
+                    let provider = MemProvider::new();
+                    let mut engine = PersistentEngine::open_on(provider.clone()).unwrap();
+                    engine
+                        .create_relation("TEST", create_test_relation_type())
+                        .unwrap();
+                    for i in 0..300i64 {
+                        engine
+                            .insert_tuple(
+                                "TEST",
+                                tuple! { id: i, name: format!("Test{i}"), value: i },
+                            )
+                            .unwrap();
+                    }
+                    if checkpoint {
+                        engine.checkpoint().unwrap();
+                    }
+                    drop(engine);
+                    provider
+                },
+                |provider| black_box(PersistentEngine::open_on(provider).unwrap()),
+                BatchSize::SmallInput,
+            );
+        });
+    }
+    group.finish();
+}
+
 /// Benchmark create relation performance
 fn bench_create_relation(c: &mut Criterion) {
     c.bench_function("mvcc_create_relation", |b| {
@@ -214,6 +257,7 @@ criterion_group!(
     bench_load_relation,
     bench_store_relation,
     bench_checkpoint,
+    bench_reopen_after_checkpoint,
     bench_create_relation,
     bench_repeated_loads,
     bench_rollback,

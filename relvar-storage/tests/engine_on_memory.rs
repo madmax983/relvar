@@ -116,3 +116,29 @@ fn dropping_a_relvar_removes_its_heap_device() {
     let engine = PersistentEngine::open_on(provider).unwrap();
     assert!(!engine.relation_exists("EMP"));
 }
+
+/// A quiescent checkpoint truncates the WAL (ADR 0003) on memory devices
+/// too, and the database reopens with every commit.
+#[test]
+fn checkpoint_truncates_the_wal_without_std() {
+    let provider = alice_and_bob();
+    let mut engine = PersistentEngine::open_on(provider.clone()).unwrap();
+    for id in 3..40i64 {
+        engine
+            .insert_tuple("EMP", tuple! { id: id, name: "Extra" })
+            .unwrap();
+    }
+    let before = engine.wal_bytes();
+    engine.checkpoint().unwrap();
+    assert!(engine.wal_bytes() < before);
+    engine
+        .insert_tuple("EMP", tuple! { id: 40i64, name: "Carol" })
+        .unwrap();
+    drop(engine);
+
+    let engine = PersistentEngine::open_on(provider).unwrap();
+    assert_eq!(engine.load_relation("EMP").unwrap().cardinality(), 40);
+    let names = names(&engine);
+    assert!(names.contains(&"Alice".to_string()));
+    assert!(names.contains(&"Carol".to_string()));
+}

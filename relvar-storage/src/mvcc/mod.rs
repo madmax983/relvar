@@ -84,11 +84,13 @@
 
 #[cfg(test)]
 mod allocation_tests;
+pub(crate) mod committed;
 pub(crate) mod pool;
 pub(crate) mod snapshot;
 pub(crate) mod version_pool;
 pub(crate) mod visibility;
 
+pub use committed::CommittedTxns;
 pub use pool::{DEFAULT_TXN_POOL_CAPACITY, MvccError, TxnPool};
 pub use snapshot::TransactionSnapshot;
 pub use version_pool::{

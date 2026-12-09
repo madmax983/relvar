@@ -481,7 +481,7 @@ fn test_gc_removes_entire_update_chain() {
         .update_tuple_versioned(tid2, &v3, test_txn(3), &mut vpool)
         .unwrap();
 
-    let mut committed = HashSet::new();
+    let mut committed = crate::mvcc::CommittedTxns::new();
     committed.insert(test_txn(1));
     committed.insert(test_txn(2));
     committed.insert(test_txn(3));

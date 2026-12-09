@@ -35,6 +35,17 @@ pub enum WalError {
     #[error("WAL buffer full ({0} bytes)")]
     BufferFull(usize),
 
+    /// The record that starts a restarted log does not fit in one page
+    /// (see [`WalManager::restart`](super::manager::WalManager::restart)).
+    #[error("WAL restart record of {0} bytes does not fit in one page")]
+    RestartRecordTooLarge(usize),
+
+    /// A log restart failed while writing the new header, so whether the
+    /// old or the new log is durable is unknown. The manager refuses every
+    /// operation; reopen the device to recover whichever log is durable.
+    #[error("WAL restart left the log indeterminate; reopen the device")]
+    Indeterminate,
+
     /// General WAL error.
     #[error("WAL error: {0}")]
     Other(String),

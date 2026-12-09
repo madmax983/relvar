@@ -414,11 +414,17 @@ pub enum WalRecord {
     /// Checkpoint marker.
     ///
     /// Records the current state of dirty pages and active transactions.
+    /// A checkpoint that truncates the log is the first record of the new
+    /// log (ADR 0003).
     Checkpoint {
         /// The minimum LSN of any active transaction.
         min_active_lsn: Lsn,
         /// Dirty pages per relation.
         dirty_pages: HashMap<String, Vec<u64>>,
+        /// Every transaction with an id below this one committed or left
+        /// no trace in the heaps. Recovery counts them all as committed,
+        /// so the Commit records of a truncated log are not needed.
+        committed_below: TransactionId,
     },
 }
 
@@ -968,6 +974,7 @@ mod tests {
         let record = WalRecord::Checkpoint {
             min_active_lsn: Lsn::new(100),
             dirty_pages,
+            committed_below: TransactionId::new(42),
         };
 
         let bytes = record.serialize().expect("serialization failed");
@@ -1019,6 +1026,7 @@ mod tests {
             WalRecord::Checkpoint {
                 min_active_lsn: Lsn::new(1),
                 dirty_pages: HashMap::new(),
+                committed_below: TransactionId::new(7),
             }
             .txn_id(),
             None
@@ -1091,6 +1099,7 @@ mod tests {
         let checkpoint = WalRecord::Checkpoint {
             min_active_lsn: Lsn::new(1),
             dirty_pages: HashMap::new(),
+            committed_below: TransactionId::new(1),
         };
         assert!(!checkpoint.is_txn_end());
     }
