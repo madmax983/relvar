@@ -147,6 +147,11 @@ pub use relvar_core::storage_engine::{InMemoryEngine, StorageEngine, StorageErro
 #[cfg(feature = "storage")]
 pub use relvar_storage::PersistentEngine;
 
+/// Block-device providers for the persistent engine (requires the
+/// `storage` feature): where its WAL, catalog and heaps live.
+#[cfg(feature = "storage")]
+pub use relvar_storage::provider;
+
 // Modules
 pub use relvar_core::algebra;
 pub use relvar_core::constraints;
@@ -189,7 +194,8 @@ pub fn in_memory() -> Database<InMemoryEngine> {
     Database::new(InMemoryEngine::new())
 }
 
-/// Open or create a persistent database (requires "storage" feature).
+/// Open or create a persistent database in a directory (requires the
+/// "storage" and "std" features).
 ///
 /// This is a convenience function for creating a database with a persistent storage engine.
 ///
@@ -205,9 +211,33 @@ pub fn in_memory() -> Database<InMemoryEngine> {
 /// let mut db = relvar::open(temp_dir.path()).unwrap();
 /// # }
 /// ```
-#[cfg(feature = "storage")]
+#[cfg(all(feature = "storage", feature = "std"))]
 pub fn open<P: AsRef<std::path::Path>>(
     path: P,
 ) -> Result<Database<PersistentEngine>, StorageError> {
     Ok(Database::new(PersistentEngine::open(path)?))
+}
+
+/// Open or create a persistent database on the devices `provider` holds
+/// (requires the "storage" feature; works without `std`).
+///
+/// # Examples
+///
+/// ```
+/// # #[cfg(feature = "storage")]
+/// # {
+/// use relvar::provider::MemProvider;
+///
+/// let mut db = relvar::open_on(MemProvider::new()).unwrap();
+/// # }
+/// ```
+///
+/// # Errors
+///
+/// Returns a [`StorageError`] if a device fails or recovery fails.
+#[cfg(feature = "storage")]
+pub fn open_on<P: provider::DeviceProvider>(
+    provider: P,
+) -> Result<Database<PersistentEngine<P>>, StorageError> {
+    Ok(Database::new(PersistentEngine::open_on(provider)?))
 }

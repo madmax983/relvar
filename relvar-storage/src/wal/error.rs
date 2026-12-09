@@ -39,10 +39,3 @@ pub enum WalError {
     #[error("WAL error: {0}")]
     Other(String),
 }
-
-/// Devices that cannot fail (such as `MemBlockDevice`).
-impl From<core::convert::Infallible> for WalError {
-    fn from(never: core::convert::Infallible) -> Self {
-        match never {}
-    }
-}

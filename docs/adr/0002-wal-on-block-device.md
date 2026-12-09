@@ -158,6 +158,37 @@ pages 2..  : blob extents: `len` bytes from page `start`
 - The catalog records each relation's heap file by name, relative to the
   database, instead of by absolute path. So a database directory can move.
 
+### The engine over a device provider (`relvar_storage::provider`)
+
+`PersistentEngine<P: DeviceProvider>` gets every device by name from a
+provider: `wal.log`, `catalog.db` and `<relvar>.heap`. The provider opens,
+creates and removes them.
+
+```mermaid
+flowchart LR
+  E["PersistentEngine&lt;P&gt;"] --> P{{"P: DeviceProvider"}}
+  P --> D["DirectoryProvider (std): files in a locked directory"]
+  P --> M["MemProvider: shared memory devices"]
+  P --> B["Board provider: flash partitions"]
+```
+
+- `DirectoryProvider` (std) is the default with `std`. It holds the
+  directory's `LOCK` file, so `PersistentEngine::open(path)` keeps its
+  one-engine-per-directory rule. The engine drops the provider last, so the
+  lock outlives every open device.
+- `MemProvider` keeps the devices in memory, and clones share them. Dropping
+  an engine and opening another on a clone is a reopen. It runs the whole
+  engine without `std`, and CI does that.
+- Device errors become `Debug` strings (`WalError::Device`,
+  `CatalogError::Device`, `HeapError::Device`), so any board driver's error
+  type works.
+- The engine hands out transaction ids from a plain counter under
+  `&mut self`, not an atomic, so it stays `Send + Sync` on Cortex-M, which
+  has no 64-bit atomics.
+- The facade's `storage` feature no longer implies `std`.
+  `relvar::open_on(provider)` works everywhere, and `relvar::open(path)`
+  needs `std`.
+
 ## Consequences
 
 - **One device trait for all storage.** A board can give the WAL its own

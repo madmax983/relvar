@@ -117,12 +117,21 @@ jobs:
       # `std` without `storage` is a supported combination too.
       - name: Check relvar facade with std but no storage
         run: cargo check -p relvar --no-default-features --features std --all-targets
-      # relvar-storage without `std`: the heap file, the WAL and the catalog
-      # over any BlockDevice, plus MVCC. The engine follows in issue #1250.
+      # relvar-storage without `std`: the whole PersistentEngine (heaps, WAL,
+      # catalog, MVCC, recovery) over any DeviceProvider (issue #1250).
       - name: Build relvar-storage for Cortex-M (no_std)
         run: cargo build -p relvar-storage --no-default-features --target thumbv8m.main-none-eabihf
       - name: Clippy relvar-storage for Cortex-M (no_std)
         run: cargo clippy -p relvar-storage --no-default-features --target thumbv8m.main-none-eabihf -- -D warnings
+      - name: Build relvar facade with storage for Cortex-M (no_std)
+        run: cargo build -p relvar --no-default-features --features storage --target thumbv8m.main-none-eabihf
+      - name: Clippy relvar facade with storage for Cortex-M (no_std)
+        run: cargo clippy -p relvar --no-default-features --features storage --target thumbv8m.main-none-eabihf -- -D warnings
+      # Run the engine on memory devices with relvar-storage built no_std.
+      - name: Test the engine without std (memory devices)
+        run: |
+          cargo test -p relvar-storage --no-default-features --test engine_on_memory
+          cargo test -p relvar --no-default-features --features storage --test open_on_provider
 
   coverage:
     name: Code Coverage
