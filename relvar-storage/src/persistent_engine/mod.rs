@@ -22,6 +22,9 @@ use std::path::Path;
 #[cfg(feature = "std")]
 pub(crate) mod lock;
 
+mod auto_checkpoint;
+pub use auto_checkpoint::{AutoCheckpoint, DEFAULT_AUTO_CHECKPOINT_WAL_BYTES};
+
 /// Per-transaction isolation bookkeeping.
 ///
 /// Records what a live transaction has observed and changed so that
@@ -147,6 +150,12 @@ pub struct PersistentEngine<P: DeviceProvider = DefaultProvider> {
     /// Isolation bookkeeping for live transactions (read/write sets,
     /// commit order). Behind a lock because reads only have `&self`.
     txn_tracker: RwLock<TxnTracker>,
+    /// When the engine checkpoints on its own (ADR 0004).
+    auto_checkpoint: AutoCheckpoint,
+    /// The error of the last automatic checkpoint that failed, until
+    /// [`take_auto_checkpoint_error`](PersistentEngine::take_auto_checkpoint_error)
+    /// takes it.
+    auto_checkpoint_error: Option<StorageError>,
     /// Storage Manager for physical data handling. It owns the device
     /// provider, which for a directory holds the exclusive directory lock
     /// for the engine's lifetime. Declared last so the lock is released
@@ -307,6 +316,8 @@ impl<P: DeviceProvider> PersistentEngine<P> {
             committed_txns: recovery_result.committed_txns, // Populate from recovery
             current_txn: None,
             txn_tracker: RwLock::new(TxnTracker::default()),
+            auto_checkpoint: AutoCheckpoint::default(),
+            auto_checkpoint_error: None,
             storage_manager: RwLock::new(storage_manager),
         };
 
@@ -355,6 +366,11 @@ impl<P: DeviceProvider> PersistentEngine<P> {
 
     /// Performs a checkpoint: makes the heaps durable, reclaims dead tuple
     /// versions and, when no transaction is live, truncates the WAL.
+    ///
+    /// The engine also runs it on its own once the WAL reaches the
+    /// [`AutoCheckpoint`] threshold (see
+    /// [`set_auto_checkpoint`](Self::set_auto_checkpoint)); calling it
+    /// directly works under every policy.
     ///
     /// A checkpoint:
     /// 1. Flushes the WAL, then syncs every heap file.
@@ -457,6 +473,79 @@ impl<P: DeviceProvider> PersistentEngine<P> {
     #[must_use]
     pub fn wal_bytes(&self) -> u64 {
         self.wal.log_bytes()
+    }
+
+    /// The automatic checkpoint policy. A new engine uses
+    /// [`AutoCheckpoint::default`]: a checkpoint once the WAL reaches
+    /// [`DEFAULT_AUTO_CHECKPOINT_WAL_BYTES`].
+    #[must_use]
+    pub const fn auto_checkpoint(&self) -> AutoCheckpoint {
+        self.auto_checkpoint
+    }
+
+    /// Sets when the engine checkpoints on its own (ADR 0004).
+    ///
+    /// Under [`AutoCheckpoint::AtWalBytes`], every transaction end (commit
+    /// or rollback, autocommit included) that leaves no transaction live
+    /// runs [`checkpoint`](Self::checkpoint) when [`wal_bytes`](Self::wal_bytes)
+    /// has reached the threshold, so the log is truncated without the
+    /// caller asking. [`AutoCheckpoint::Disabled`] leaves it to manual
+    /// checkpoints, which work under every policy.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use core::num::NonZeroU64;
+    /// use relvar_core::storage_engine::StorageEngine;
+    /// use relvar_core::tuple;
+    /// use relvar_core::types::{RelationType, ScalarType, TupleType};
+    /// use relvar_storage::PersistentEngine;
+    /// use relvar_storage::persistent_engine::AutoCheckpoint;
+    /// use relvar_storage::provider::MemProvider;
+    ///
+    /// let mut engine = PersistentEngine::open_on(MemProvider::new()).unwrap();
+    /// let threshold = 4096;
+    /// engine.set_auto_checkpoint(AutoCheckpoint::AtWalBytes(
+    ///     NonZeroU64::new(threshold).unwrap(),
+    /// ));
+    /// let heading = TupleType::new().with_attribute("id", ScalarType::Int);
+    /// engine.create_relation("R", RelationType::new(heading)).unwrap();
+    /// for id in 0..500i64 {
+    ///     engine.insert_tuple("R", tuple! { id: id }).unwrap();
+    ///     assert!(engine.wal_bytes() < threshold);
+    /// }
+    /// ```
+    pub fn set_auto_checkpoint(&mut self, policy: AutoCheckpoint) {
+        self.auto_checkpoint = policy;
+    }
+
+    /// Takes the error of the last automatic checkpoint that failed, if
+    /// any.
+    ///
+    /// An automatic checkpoint runs after its transaction has ended, so
+    /// its failure is not the transaction's: the commit or rollback still
+    /// returns its own outcome. A failed checkpoint leaves a database that
+    /// reopens correctly (see [`checkpoint`](Self::checkpoint)) and the
+    /// next quiescent transaction end tries again; this reports why the
+    /// log has not shrunk.
+    pub fn take_auto_checkpoint_error(&mut self) -> Option<StorageError> {
+        self.auto_checkpoint_error.take()
+    }
+
+    /// Runs the automatic checkpoint when the policy says it is due.
+    ///
+    /// Called at the end of every transaction, whatever its outcome. Due
+    /// only with no transaction live, so the checkpoint always truncates.
+    fn auto_checkpoint_if_due(&mut self) {
+        if !self
+            .auto_checkpoint
+            .is_due(self.wal_bytes(), self.txn_pool.active_count())
+        {
+            return;
+        }
+        if let Err(error) = self.checkpoint() {
+            self.auto_checkpoint_error = Some(error);
+        }
     }
 
     /// Flush WAL to disk.
@@ -773,15 +862,18 @@ impl<P: DeviceProvider> StorageEngine for PersistentEngine<P> {
         // contract ("on Err the transaction is no longer active") holds
         // without a second abort here (which would only append a duplicate
         // Abort record).
-        self.commit_txn_durable(snapshot)?;
-        Ok(())
+        let result = self.commit_txn_durable(snapshot);
+        self.auto_checkpoint_if_due();
+        result
     }
 
     fn rollback_transaction(&mut self, snapshot: Self::Snapshot) -> Result<(), StorageError> {
         // Only a live transaction can roll back; an Abort record after a
         // Commit (or a second Abort) is refused with nothing logged.
         self.ensure_live(snapshot.txn_id)?;
-        self.abort_txn(snapshot.txn_id)
+        let result = self.abort_txn(snapshot.txn_id);
+        self.auto_checkpoint_if_due();
+        result
     }
 }
 
@@ -1153,6 +1245,7 @@ impl<P: DeviceProvider> PersistentEngine<P> {
                 // transaction would stay ambient and swallow later
                 // writes into a transaction that never commits.
                 let _ = self.abort_txn(txn_id);
+                self.auto_checkpoint_if_due();
                 Err(error)
             }
         }

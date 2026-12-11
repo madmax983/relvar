@@ -2,6 +2,7 @@
 
 mod abort;
 mod atomicity;
+mod auto_checkpoint;
 mod basic;
 mod checkpoint;
 mod common;

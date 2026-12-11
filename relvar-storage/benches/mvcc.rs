@@ -4,12 +4,13 @@
 //! Internal MVCC mechanisms are tested but not directly benchmarked to maintain
 //! TTM compliance (no exposure of physical implementation details).
 
+use core::num::NonZeroU64;
 use criterion::{BatchSize, Criterion, black_box, criterion_group, criterion_main};
 use relvar_core::StorageEngine;
 use relvar_core::tuple;
 use relvar_core::types::{RelationType, ScalarType, TupleType};
 use relvar_core::values::Relation;
-use relvar_storage::persistent_engine::PersistentEngine;
+use relvar_storage::persistent_engine::{AutoCheckpoint, PersistentEngine};
 use relvar_storage::provider::MemProvider;
 use tempfile::TempDir;
 
@@ -252,8 +253,48 @@ fn bench_rollback(c: &mut Criterion) {
     });
 }
 
+/// Benchmark 300 autocommit inserts with automatic checkpointing off and
+/// at an 8 KiB WAL threshold (ADR 0004): the cost of the size check on
+/// every transaction end plus the checkpoints it triggers. In memory, so
+/// no fsync.
+fn bench_auto_checkpoint(c: &mut Criterion) {
+    let mut group = c.benchmark_group("mvcc_300_autocommits");
+    let threshold = NonZeroU64::new(8 * 1024).unwrap();
+    for (name, policy) in [
+        ("auto_checkpoint_disabled", AutoCheckpoint::Disabled),
+        ("auto_checkpoint_8k", AutoCheckpoint::AtWalBytes(threshold)),
+    ] {
+        group.bench_function(name, |b| {
+            b.iter_batched(
+                || {
+                    let mut engine = PersistentEngine::open_on(MemProvider::new()).unwrap();
+                    engine.set_auto_checkpoint(policy);
+                    engine
+                        .create_relation("TEST", create_test_relation_type())
+                        .unwrap();
+                    engine
+                },
+                |mut engine| {
+                    for i in 0..300i64 {
+                        engine
+                            .insert_tuple(
+                                "TEST",
+                                tuple! { id: i, name: format!("Test{i}"), value: i },
+                            )
+                            .unwrap();
+                    }
+                    black_box(engine)
+                },
+                BatchSize::SmallInput,
+            );
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
+    bench_auto_checkpoint,
     bench_load_relation,
     bench_store_relation,
     bench_checkpoint,
