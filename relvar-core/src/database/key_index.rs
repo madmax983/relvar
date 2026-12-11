@@ -18,6 +18,16 @@
 //!   ([`Database::begin`](crate::database::Database::begin),
 //!   [`Database::rollback`](crate::database::Database::rollback)).
 //!
+//! - dropped for a relation whenever a write to it fails part way or
+//!   cannot be undone, so it is rebuilt from storage on next use.
+//!
+//! Invariant: while an entry `(R, K)` is present it holds exactly the
+//! `K`-values of `R`'s current value as this `Database` sees it. Key checks
+//! need "no missing values" (else a duplicate slips in); foreign-key checks
+//! on insert probe the referenced key's entry too (ADR 0005), so they also
+//! need "no phantom values" (else a dangling reference slips in). An absent
+//! entry claims nothing: callers rebuild it or fall back to a load.
+//!
 //! This lives at the `Database` layer rather than on the [`StorageEngine`]
 //! trait so both the in-memory and persistent engines benefit without any
 //! trait changes.
@@ -152,8 +162,31 @@ impl<E: StorageEngine> Database<E> {
         Ok(())
     }
 
-    /// Check one tuple's key values against the index.
+    /// Warm the key-index entries of every relvar that `relation_name`'s
+    /// foreign keys reference (other than itself), so the insert plan can
+    /// decide those keys by an index probe (ADR 0005).
     ///
+    /// Best effort: if warming a target fails, its entry stays absent and
+    /// the insert plan falls back to loading the referenced relation, which
+    /// raises the same error at the point the old per-tuple check did. That
+    /// keeps error precedence unchanged.
+    pub(crate) fn warm_foreign_key_targets(&mut self, relation_name: &str) {
+        let Some(foreign_keys) = self.constraints.get_foreign_key_constraints(relation_name) else {
+            return;
+        };
+        let targets: Vec<String> = foreign_keys
+            .foreign_keys()
+            .iter()
+            .map(|fk| fk.referenced_relation_name())
+            .filter(|target| *target != relation_name)
+            .map(ToString::to_string)
+            .collect();
+        for target in targets {
+            // Ignored on purpose; see the doc comment.
+            let _ = self.ensure_key_index(&target);
+        }
+    }
+
     /// Apply staged key values to the index after a successful write.
     ///
     /// Must only be called once the corresponding tuples are stored; never

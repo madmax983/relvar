@@ -18,6 +18,10 @@ env:
 # job, here and in docs.yml and verify.yml. A floating `stable` let new
 # clippy lints turn trunk red with no code change. Bump it on purpose, in
 # all three workflows at once, and fix any new lints in the same PR.
+#
+# Each job's commands live in the xtask crate (`cargo xtask <task>`, see
+# xtask/README.md); this file only installs toolchains, caches and uploads
+# results around them, so every job can be run locally with the same task.
 
 jobs:
   fmt:
@@ -29,7 +33,7 @@ jobs:
         with:
           components: rustfmt
       - name: Check formatting
-        run: cargo fmt --all -- --check
+        run: cargo xtask fmt
 
   clippy:
     name: Clippy
@@ -42,7 +46,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Run clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo xtask clippy
 
   test:
     name: Test Suite
@@ -59,7 +63,7 @@ jobs:
           toolchain: ${{ matrix.rust }}
       - uses: Swatinem/rust-cache@v2
       - name: Run tests
-        run: cargo test --all-features --release
+        run: cargo xtask test
 
   build:
     name: Build
@@ -70,7 +74,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
       - name: Build
-        run: cargo build --release --all-features
+        run: cargo xtask build
 
   no_std:
     name: no_std (thumbv8m)
@@ -83,55 +87,10 @@ jobs:
           targets: thumbv8m.main-none-eabihf
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      # Default features are `#![no_std]` + `alloc` (v0.12): bare-metal builds
-      # must work out of the box.
-      - name: Build relvar-core for Cortex-M (default features)
-        run: cargo build -p relvar-core --target thumbv8m.main-none-eabihf
-      - name: Build relvar-storage-core for Cortex-M (default features)
-        run: cargo build -p relvar-storage-core --target thumbv8m.main-none-eabihf
-      # The explicit opt-out must keep working too.
-      - name: Build relvar-core for Cortex-M without default features
-        run: cargo build -p relvar-core --no-default-features --target thumbv8m.main-none-eabihf
-      - name: Build relvar-storage-core for Cortex-M without default features
-        run: cargo build -p relvar-storage-core --no-default-features --target thumbv8m.main-none-eabihf
-      # The `relvar` facade defaults to std (persistent storage, import/export);
-      # `--no-default-features` is its `#![no_std]` + `alloc` build.
-      - name: Build relvar facade for Cortex-M without default features
-        run: cargo build -p relvar --no-default-features --target thumbv8m.main-none-eabihf
-      - name: Build relvar facade for Cortex-M (release)
-        run: cargo build -p relvar --no-default-features --release --target thumbv8m.main-none-eabihf
-      # Lint the no_std configurations on the bare-metal target itself: the
-      # host clippy job runs with --all-features and never sees these cfgs.
-      - name: Clippy (no_std, Cortex-M)
-        run: |
-          cargo clippy -p relvar-core --no-default-features --target thumbv8m.main-none-eabihf -- -D warnings
-          cargo clippy -p relvar-storage-core --no-default-features --target thumbv8m.main-none-eabihf -- -D warnings
-          cargo clippy -p relvar --no-default-features --target thumbv8m.main-none-eabihf -- -D warnings
-      # Smoke-test the default (no_std) feature set on the host as well.
-      - name: Test relvar-core with default features
-        run: cargo test -p relvar-core
-      - name: Test relvar-storage-core with default features
-        run: cargo test -p relvar-storage-core
-      - name: Test relvar facade without default features
-        run: cargo test -p relvar --no-default-features
-      # `std` without `storage` is a supported combination too.
-      - name: Check relvar facade with std but no storage
-        run: cargo check -p relvar --no-default-features --features std --all-targets
-      # relvar-storage without `std`: the whole PersistentEngine (heaps, WAL,
-      # catalog, MVCC, recovery) over any DeviceProvider (issue #1250).
-      - name: Build relvar-storage for Cortex-M (no_std)
-        run: cargo build -p relvar-storage --no-default-features --target thumbv8m.main-none-eabihf
-      - name: Clippy relvar-storage for Cortex-M (no_std)
-        run: cargo clippy -p relvar-storage --no-default-features --target thumbv8m.main-none-eabihf -- -D warnings
-      - name: Build relvar facade with storage for Cortex-M (no_std)
-        run: cargo build -p relvar --no-default-features --features storage --target thumbv8m.main-none-eabihf
-      - name: Clippy relvar facade with storage for Cortex-M (no_std)
-        run: cargo clippy -p relvar --no-default-features --features storage --target thumbv8m.main-none-eabihf -- -D warnings
-      # Run the engine on memory devices with relvar-storage built no_std.
-      - name: Test the engine without std (memory devices)
-        run: |
-          cargo test -p relvar-storage --no-default-features --test engine_on_memory
-          cargo test -p relvar --no-default-features --features storage --test open_on_provider
+      # Builds, lints and smoke-tests every no_std configuration on the
+      # bare-metal target (list and rationale in xtask/src/tasks.rs).
+      - name: no_std builds, clippy and tests
+        run: cargo xtask no-std
 
   coverage:
     name: Code Coverage
@@ -148,7 +107,7 @@ jobs:
         uses: taiki-e/install-action@cargo-llvm-cov
 
       - name: Generate coverage
-        run: cargo llvm-cov --all-features --workspace --lcov --output-path lcov.info
+        run: cargo xtask coverage
 
       - name: Upload to Codecov
         uses: codecov/codecov-action@v4
@@ -169,14 +128,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
 
-      - name: Run storage benchmarks
-        run: cargo bench --bench storage -- --output-format bencher | tee storage-output.txt
-
-      - name: Run algebra benchmarks
-        run: cargo bench --bench algebra -- --output-format bencher | tee algebra-output.txt
-
-      - name: Run database benchmarks
-        run: cargo bench --bench database -- --output-format bencher | tee database-output.txt
+      - name: Run benchmarks
+        run: cargo xtask bench
 
       - name: Store benchmark results
         uses: actions/upload-artifact@v4

@@ -133,8 +133,8 @@ a flash driver should erase blocks.
 ## Consequences
 
 - The log no longer grows without bound if the application checkpoints
-  while quiescent. Nothing checkpoints automatically yet; an automatic
-  checkpoint when the log passes a size is possible follow-up work.
+  while quiescent. [ADR 0004](0004-automatic-checkpoint-by-wal-size.md)
+  makes the engine do so on its own once the log passes a size.
 - The committed set in memory is bounded the same way.
 - A quiescent checkpoint opens and garbage-collects every heap, so it
   costs time proportional to the database, not to the work since the last

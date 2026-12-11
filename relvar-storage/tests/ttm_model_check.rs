@@ -9,8 +9,11 @@
 //! commit / rollback, interleaved with checkpoints and crashes (drop +
 //! reopen). A checkpoint changes nothing the model can see; with no
 //! transaction live it truncates the WAL (ADR 0003), so later crashes
-//! recover from the truncated log. Each history
-//! is replayed on a real `PersistentEngine`, and after every step:
+//! recover from the truncated log. The search runs twice: with automatic
+//! checkpoints off, and with a one-byte threshold so every commit or
+//! rollback that leaves nothing live truncates the log too (ADR 0004).
+//! Each history is replayed on a real `PersistentEngine`, and after every
+//! step:
 //!
 //! - every live transaction reads exactly its snapshot plus its own writes
 //!   (no dirty reads, repeatable reads, read-your-writes);
@@ -42,6 +45,7 @@
 //! `cargo test --release -p relvar-storage --test ttm_model_check`.
 
 use std::collections::BTreeSet;
+use std::num::NonZeroU64;
 use std::path::Path;
 
 use relvar_core::storage_engine::{IsolationLevel, StorageEngine};
@@ -49,7 +53,7 @@ use relvar_core::tuple;
 use relvar_core::types::{RelationType, ScalarType, TupleType};
 use relvar_core::values::Relation;
 use relvar_storage::PersistentEngine;
-use relvar_storage::persistent_engine::PersistentSnapshot;
+use relvar_storage::persistent_engine::{AutoCheckpoint, PersistentSnapshot};
 use stateright::{Checker, Model, Property};
 
 /// The relvar under test (heading `{id: Int}`).
@@ -252,6 +256,8 @@ struct State {
 /// The Stateright model: histories up to `depth` actions.
 struct EngineModel {
     depth: usize,
+    /// The engine's automatic checkpoint policy.
+    policy: AutoCheckpoint,
 }
 
 /// The heading of [`RELVAR`].
@@ -284,9 +290,10 @@ fn scratch_dir() -> tempfile::TempDir {
 
 /// Replays a history on a real engine and checks every step against the
 /// model. Returns a description of the first divergence.
-fn replay(history: &[Action]) -> Result<(), String> {
+fn replay(history: &[Action], policy: AutoCheckpoint) -> Result<(), String> {
     let dir = scratch_dir();
     let mut engine = PersistentEngine::open(dir.path()).map_err(|e| format!("open: {e}"))?;
+    engine.set_auto_checkpoint(policy);
     engine
         .create_relation(RELVAR, rel_type())
         .map_err(|e| format!("create: {e}"))?;
@@ -303,6 +310,7 @@ fn replay(history: &[Action]) -> Result<(), String> {
             handles = [None, None];
             drop(engine);
             engine = PersistentEngine::open(dir.path()).map_err(|e| format!("reopen: {e}"))?;
+            engine.set_auto_checkpoint(policy);
             Ok(())
         } else {
             run(&mut engine, &mut handles, action)
@@ -319,6 +327,39 @@ fn replay(history: &[Action]) -> Result<(), String> {
         model.apply(action);
         check(&mut engine, &handles, &model)
             .map_err(|e| format!("after step {step} {action:?}: {e}"))?;
+        check_auto_checkpoint(&mut engine, &model, action, policy)
+            .map_err(|e| format!("after step {step} {action:?}: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Bytes the WAL may hold right after a quiescent checkpoint: its one
+/// checkpoint record, with room to spare.
+const ONE_RECORD: u64 = 64;
+
+/// Checks the automatic checkpoint policy (ADR 0004, proved in
+/// `verify/verus/auto_checkpoint.rs`): no automatic checkpoint failed,
+/// and a commit or rollback that left nothing live left the log below the
+/// threshold or cut back to one record.
+fn check_auto_checkpoint(
+    engine: &mut PersistentEngine,
+    model: &Abstract,
+    action: Action,
+    policy: AutoCheckpoint,
+) -> Result<(), String> {
+    if let Some(error) = engine.take_auto_checkpoint_error() {
+        return Err(format!("automatic checkpoint failed: {error}"));
+    }
+    let AutoCheckpoint::AtWalBytes(threshold) = policy else {
+        return Ok(());
+    };
+    let ended = matches!(action, Action::Commit(_) | Action::Rollback(_));
+    let quiescent = model.txns.iter().all(Option::is_none);
+    let bytes = engine.wal_bytes();
+    if ended && quiescent && bytes >= threshold.get() && bytes > ONE_RECORD {
+        return Err(format!(
+            "quiescent after a transaction end with {bytes} WAL bytes, threshold {threshold}"
+        ));
     }
     Ok(())
 }
@@ -471,7 +512,7 @@ impl Model for EngineModel {
     fn properties(&self) -> Vec<Property<Self>> {
         vec![Property::always(
             "engine refines the transaction model",
-            |_, state: &State| match replay(&state.history) {
+            |model: &EngineModel, state: &State| match replay(&state.history, model.policy) {
                 Ok(()) => true,
                 Err(e) => {
                     eprintln!("divergence for {:?}: {e}", state.history);
@@ -482,21 +523,36 @@ impl Model for EngineModel {
     }
 }
 
-#[test]
-fn persistent_engine_refines_snapshot_isolation_model() {
+/// Explores every history up to the depth bound with the engine on
+/// `policy`.
+fn model_check(policy: AutoCheckpoint) {
     let depth = std::env::var("RELVAR_MODEL_CHECK_DEPTH")
         .ok()
         .and_then(|d| d.parse().ok())
         .unwrap_or(5);
-    let checker = EngineModel { depth }
+    let checker = EngineModel { depth, policy }
         .checker()
         .threads(std::thread::available_parallelism().map_or(1, |n| n.get()))
         .spawn_bfs()
         .join();
     checker.assert_properties();
     eprintln!(
-        "model check: depth {depth}, {} states",
+        "model check ({policy:?}): depth {depth}, {} states",
         checker.unique_state_count()
     );
     assert!(checker.unique_state_count() > 1);
+}
+
+/// Checkpoints only when the history says so.
+#[test]
+fn persistent_engine_refines_snapshot_isolation_model() {
+    model_check(AutoCheckpoint::Disabled);
+}
+
+/// A one-byte threshold: every commit or rollback that leaves nothing live
+/// also truncates the WAL (ADR 0004), so crashes recover from logs the
+/// engine cut on its own.
+#[test]
+fn persistent_engine_refines_the_model_with_automatic_checkpoints() {
+    model_check(AutoCheckpoint::AtWalBytes(NonZeroU64::MIN));
 }

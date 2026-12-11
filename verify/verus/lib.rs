@@ -24,3 +24,5 @@ pub mod expr;
 pub mod mvcc;
 pub mod scalar;
 pub mod wal;
+pub mod auto_checkpoint;
+pub mod fk_probe;

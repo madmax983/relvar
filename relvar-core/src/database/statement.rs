@@ -101,6 +101,11 @@ impl<E: StorageEngine> Database<E> {
     /// statement on violation, and otherwise commits its engine
     /// transaction (if it has one).
     ///
+    /// `affected` names the relvars the statement wrote. If the undo or the
+    /// commit fails, storage may no longer match their key-index entries,
+    /// so those entries are dropped and rebuilt on next use (the index must
+    /// stay exact: ADR 0005).
+    ///
     /// # Errors
     ///
     /// [`DatabaseError::AssertionViolation`] naming the first violated
@@ -109,14 +114,31 @@ impl<E: StorageEngine> Database<E> {
     pub(crate) fn finish_statement(
         &mut self,
         guard: StatementGuard<E::Snapshot>,
+        affected: &[&str],
     ) -> Result<(), DatabaseError> {
         if let Err(violation) = self.evaluate_assertions() {
-            self.abort_statement(guard)?;
+            if let Err(undo_error) = self.abort_statement(guard) {
+                self.invalidate_key_index(affected);
+                return Err(undo_error);
+            }
             return Err(violation.into());
         }
-        if let StatementGuard::Engine(snapshot) = guard {
-            self.engine.commit_transaction(snapshot)?;
+        if let StatementGuard::Engine(snapshot) = guard
+            && let Err(commit_error) = self.engine.commit_transaction(snapshot)
+        {
+            self.invalidate_key_index(affected);
+            return Err(commit_error.into());
         }
         Ok(())
+    }
+
+    /// Drops the key-index entries of `affected` after a statement whose
+    /// effect on storage is unknown (its undo or commit failed), so the
+    /// next use rebuilds them from storage instead of trusting entries that
+    /// may claim a value storage does not hold, or miss one it does.
+    fn invalidate_key_index(&mut self, affected: &[&str]) {
+        for name in affected {
+            self.remove_key_index(name);
+        }
     }
 }

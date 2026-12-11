@@ -23,13 +23,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
 
+      # cargo doc for the database crates, plus an index page that
+      # redirects to the facade (`--enable-index-page` is nightly-only).
       - name: Build documentation
-        # `--enable-index-page` is nightly-only; the redirect below gives
-        # the docs root an index page on the pinned stable toolchain.
-        run: cargo doc --no-deps --all-features
-
-      - name: Add index redirect
-        run: echo '<meta http-equiv="refresh" content="0; url=relvar/index.html">' > target/doc/index.html
+        run: cargo xtask docs
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3

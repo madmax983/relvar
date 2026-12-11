@@ -278,13 +278,16 @@ impl<E: StorageEngine> Database<E> {
         let guard = self.begin_statement_guard(&names, finals.len() > 1)?;
         for (name, relation) in &finals {
             if let Err(write_error) = self.engine.store_relation(name, relation) {
+                for name in &names {
+                    self.remove_key_index(name);
+                }
                 self.abort_statement(guard)?;
                 return Err(write_error.into());
             }
         }
         // Database assertions see the final state; a violation undoes
         // every write.
-        self.finish_statement(guard)?;
+        self.finish_statement(guard, &names)?;
 
         // 5. The statement took effect: refresh the key index (#23) from
         //    the values in hand.
