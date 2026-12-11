@@ -270,13 +270,18 @@ fn bench_bulk_insert_fk(c: &mut Criterion) {
 /// full clone plus an O(R) scan per tuple; the prepared plan loads once and
 /// probes a set.
 fn mem_db_with_fk() -> relvar::Database<relvar::InMemoryEngine> {
+    mem_db_with_fk_sized(100)
+}
+
+/// [`mem_db_with_fk`] with `departments` referenced tuples.
+fn mem_db_with_fk_sized(departments: i64) -> relvar::Database<relvar::InMemoryEngine> {
     let mut db = relvar::in_memory();
     db.create_relvar(
         "DEPT",
         RelationType::new(TupleType::new().with_attribute("id".to_string(), ScalarType::Int)),
     )
     .unwrap();
-    let dept_tuples: Vec<Tuple> = (0..100).map(|i| tuple! { id: i as i64 }).collect();
+    let dept_tuples: Vec<Tuple> = (0..departments).map(|i| tuple! { id: i }).collect();
     db.bulk_insert("DEPT", dept_tuples).unwrap();
     // A foreign key references a declared key of DEPT.
     let dept_pk = PrimaryKey::new(vec!["id".to_string()]).unwrap();
@@ -315,6 +320,42 @@ fn bench_mem_fk_bulk(c: &mut Criterion) {
     group.finish();
 }
 
+/// ADR 0005: 20 autocommit single inserts into EMP while DEPT (the
+/// referenced relvar) grows. Each insert used to load and scan DEPT, so the
+/// cost grew with it; with the key-index probe it should stay flat.
+fn bench_mem_fk_single_by_referenced_size(c: &mut Criterion) {
+    let mut group = c.benchmark_group("v12_mem_fk_single_by_referenced_size");
+    group.measurement_time(Duration::from_secs(2));
+    group.sample_size(20);
+    for departments in [100i64, 1_000, 10_000] {
+        group.throughput(Throughput::Elements(20));
+        group.bench_with_input(
+            BenchmarkId::from_parameter(departments),
+            &departments,
+            |b, &departments| {
+                b.iter_batched(
+                    || {
+                        let mut db = mem_db_with_fk_sized(departments);
+                        // Warm the key index as a long-lived database has.
+                        db.insert("EMP", make_fk_tuple(1_000_000)).unwrap();
+                        db
+                    },
+                    // Returned, not dropped here: dropping a database with
+                    // a large DEPT would swamp the inserts being measured.
+                    |mut db| {
+                        for i in 0..20 {
+                            db.insert("EMP", make_fk_tuple(i)).unwrap();
+                        }
+                        black_box(db)
+                    },
+                    BatchSize::SmallInput,
+                );
+            },
+        );
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_single_inserts,
@@ -325,5 +366,6 @@ criterion_group!(
     bench_single_inserts_fk,
     bench_bulk_insert_fk,
     bench_mem_fk_bulk,
+    bench_mem_fk_single_by_referenced_size,
 );
 criterion_main!(benches);

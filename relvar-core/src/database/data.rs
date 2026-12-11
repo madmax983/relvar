@@ -40,14 +40,17 @@ impl<E: StorageEngine> Database<E> {
         let guard = self.begin_statement_guard(&[relation_name], false)?;
 
         // Insert into engine, restoring the pre-insert state if it fails.
+        // The relation's key-index entries are dropped first: if the undo
+        // fails too, storage may not match them any more.
         if let Err(op_error) = self.engine.insert_tuple(relation_name, tuple) {
+            self.remove_key_index(relation_name);
             self.abort_statement(guard)?;
             return Err(op_error.into());
         }
 
         // Enforce database assertions against the post-insert state,
         // undoing the insert on violation.
-        self.finish_statement(guard)?;
+        self.finish_statement(guard, &[relation_name])?;
 
         // The key index is updated only once the insert is fully committed:
         // a failed write or a rolled-back assertion must not leave phantom
@@ -127,6 +130,7 @@ impl<E: StorageEngine> Database<E> {
         // out of the per-tuple loop (referenced relations are loaded once
         // per FK per batch, on first use); same checks, same order, same
         // errors.
+        self.warm_foreign_key_targets(relation_name);
         let mut content_plan = InsertContentPlan::prepare(self, relation_name)?;
         for tuple in &tuples {
             content_plan.validate_tuple_content(tuple)?;
@@ -176,6 +180,12 @@ impl<E: StorageEngine> Database<E> {
             }
         }
         if let Some(error) = write_error {
+            // Inside a user transaction without assertions the batch is
+            // unguarded, so the tuples written before the failure stay; and
+            // a best-effort undo may fail. Either way the key index no
+            // longer describes storage: drop the relation's entries so they
+            // are rebuilt on next use.
+            self.remove_key_index(relation_name);
             // Best-effort undo; the original write error is what the caller
             // sees.
             let _ = self.abort_statement(guard);
@@ -184,7 +194,7 @@ impl<E: StorageEngine> Database<E> {
 
         // Enforce database assertions against the post-batch state, undoing
         // the batch on violation, then commit the batch's own transaction.
-        self.finish_statement(guard)?;
+        self.finish_statement(guard, &[relation_name])?;
 
         // Publish the staged index entries only once the batch is fully
         // committed: a failed write or a rolled-back assertion must not
@@ -336,13 +346,14 @@ impl<E: StorageEngine> Database<E> {
 
         // Store the new relation, restoring the pre-delete state if it fails.
         if let Err(op_error) = self.engine.store_relation(relation_name, &new_relation) {
+            self.remove_key_index(relation_name);
             self.abort_statement(guard)?;
             return Err(op_error.into());
         }
 
         // Enforce database assertions against the post-delete state,
         // undoing the delete on violation.
-        self.finish_statement(guard)?;
+        self.finish_statement(guard, &[relation_name])?;
 
         // Rebuild this relation's key index entries from the post-delete
         // state (#23). Deferred until the delete is committed so a rollback
@@ -467,13 +478,14 @@ impl<E: StorageEngine> Database<E> {
 
         // Store the new relation, restoring the pre-update state if it fails.
         if let Err(op_error) = self.engine.store_relation(relation_name, &new_relation) {
+            self.remove_key_index(relation_name);
             self.abort_statement(guard)?;
             return Err(op_error.into());
         }
 
         // Enforce database assertions against the post-update state,
         // undoing the update on violation.
-        self.finish_statement(guard)?;
+        self.finish_statement(guard, &[relation_name])?;
 
         // Rebuild this relation's key index entries from the post-update
         // state (#23). Deferred until the update is committed so a rollback
@@ -502,6 +514,7 @@ impl<E: StorageEngine> Database<E> {
     ) -> Result<StagedKeyValues, DatabaseError> {
         // v0.11: prepared per-batch plans; same checks, same order, same
         // errors as the unbatched validators.
+        self.warm_foreign_key_targets(relation_name);
         let mut content_plan = InsertContentPlan::prepare(self, relation_name)?;
         content_plan.validate_tuple_content(tuple)?;
         content_plan.validate_self_references(core::slice::from_ref(tuple))?;

@@ -5,12 +5,14 @@
 //!
 //! - [`InsertContentPlan`]: the relation heading (one `get_relation_metadata`
 //!   per batch instead of per tuple) and the type/CHECK/foreign-key
-//!   definition lookups. Foreign-key referenced relations are loaded lazily
-//!   on the first tuple's content check — once per FK per batch instead of
-//!   once per tuple per FK — and each load feeds a pre-built probe set that
-//!   turns the per-tuple O(R) referenced scan into an O(1) set probe. The
-//!   laziness keeps load-failure precedence identical to the old per-tuple
-//!   loader (a missing referenced relation still surfaces after the current
+//!   definition lookups. A foreign key to another relvar is decided by one
+//!   probe of that relvar's [`KeyIndex`] entry for the referenced key (ADR
+//!   0005): the entry holds exactly the key's values, so no referenced
+//!   relation is loaded. Only when the entry is absent (the index could not
+//!   be warmed) is the referenced relation loaded, lazily on the first
+//!   tuple's content check and once per FK per batch, into a probe set.
+//!   The laziness keeps load-failure precedence identical to the old
+//!   per-tuple loader (a failing load still surfaces after the current
 //!   tuple's heading/type/CHECK checks).
 //! - [`InsertKeyPlan`]: the key attribute lists and key-index lookup keys
 //!   (no per-tuple allocation of the `(relation name, key attributes)`
@@ -24,7 +26,7 @@
 use crate::collections::{HashMap, HashSet};
 use crate::constraints::{
     AttributeConstraints, CheckConstraints, ConstraintManagerError, ForeignKey,
-    ForeignKeyConstraints,
+    ForeignKeyConstraints, ForeignKeyError,
 };
 use crate::database::Database;
 use crate::database::golden_rule::foreign_key_violation;
@@ -49,6 +51,109 @@ struct PreparedForeignKey<'a> {
     referenced_keys: HashSet<Vec<ScalarValue>>,
 }
 
+/// One foreign key decided by probing the referenced relvar's key index.
+///
+/// The index entry holds the referenced key's values in *key attribute
+/// order*, which may differ from the order the foreign key lists its
+/// referenced attributes in. `probe_attributes` are the referencing
+/// attributes permuted into key order: position `j` names the referencing
+/// attribute that maps to the key's `j`-th attribute. Building the probe in
+/// that order makes membership in the entry equivalent to "some referenced
+/// tuple matches" (`verify/verus/fk_probe.rs`).
+struct IndexedForeignKey<'a> {
+    probe_attributes: Vec<&'a String>,
+    referenced_keys: &'a HashSet<Vec<ScalarValue>>,
+}
+
+impl IndexedForeignKey<'_> {
+    /// `Ok(true)` when `tuple` references no existing key value. Same
+    /// missing-attribute error as
+    /// [`ForeignKey::would_violate_against_set`].
+    fn would_violate(&self, tuple: &Tuple) -> Result<bool, ConstraintManagerError> {
+        let value_of = |attribute: &String| {
+            tuple.get(attribute).ok_or_else(|| {
+                ConstraintManagerError::ForeignKeyViolation(
+                    ForeignKeyError::MissingAttribute(attribute.to_string()).to_string(),
+                )
+            })
+        };
+        if let [attribute] = self.probe_attributes.as_slice() {
+            // `Vec<ScalarValue>` borrows as `[ScalarValue]`: no allocation.
+            let value = value_of(attribute)?;
+            return Ok(!self.referenced_keys.contains(core::slice::from_ref(value)));
+        }
+        let mut values = Vec::with_capacity(self.probe_attributes.len());
+        for attribute in &self.probe_attributes {
+            values.push(value_of(attribute)?.clone());
+        }
+        Ok(!self.referenced_keys.contains(&values))
+    }
+}
+
+/// How one foreign key to another relvar is decided.
+enum ForeignKeyCheck<'a> {
+    /// By a probe of the referenced relvar's key-index entry.
+    Indexed(IndexedForeignKey<'a>),
+    /// Against a probe set built from a load of the referenced relation,
+    /// when the index entry was absent.
+    Loaded(PreparedForeignKey<'a>),
+}
+
+impl ForeignKeyCheck<'_> {
+    fn would_violate(&self, tuple: &Tuple) -> Result<bool, ConstraintManagerError> {
+        match self {
+            Self::Indexed(probe) => probe.would_violate(tuple),
+            Self::Loaded(prepared) => prepared
+                .foreign_key
+                .would_violate_against_set(tuple, &prepared.referenced_keys)
+                .map_err(|e| ConstraintManagerError::ForeignKeyViolation(e.to_string())),
+        }
+    }
+}
+
+/// The key-index entry for the key `fk` references, with the referencing
+/// attributes permuted into that key's attribute order.
+///
+/// `None` when the referenced relvar has no declared key equal (as a set)
+/// to the foreign key's referenced attributes, or when the index has no
+/// entry for it; the caller then falls back to loading the relation.
+fn indexed_foreign_key<'a, E: StorageEngine>(
+    db: &'a Database<E>,
+    fk: &'a ForeignKey,
+) -> Option<IndexedForeignKey<'a>> {
+    let referenced = fk.referenced_relation_name();
+    let referenced_attributes = fk.referenced_attributes();
+    let constraints = db.constraints.get_key_constraints(referenced)?;
+    let key_attributes = constraints
+        .primary_key()
+        .map(|pk| pk.attributes())
+        .into_iter()
+        .chain(
+            constraints
+                .candidate_keys()
+                .iter()
+                .map(|ck| ck.attributes()),
+        )
+        .find(|key| {
+            key.len() == referenced_attributes.len()
+                && key.iter().all(|a| referenced_attributes.contains(a))
+        })?;
+    let mut probe_attributes = Vec::with_capacity(key_attributes.len());
+    for key_attribute in key_attributes {
+        let position = referenced_attributes
+            .iter()
+            .position(|a| a == key_attribute)?;
+        probe_attributes.push(fk.foreign_key_attributes().get(position)?);
+    }
+    let (_, referenced_keys) = db
+        .key_index
+        .get_key_value(&(referenced.to_string(), key_attributes.to_vec()))?;
+    Some(IndexedForeignKey {
+        probe_attributes,
+        referenced_keys,
+    })
+}
+
 /// Prepared per-batch validation state for heading, type, CHECK, and
 /// foreign-key constraints.
 ///
@@ -57,13 +162,15 @@ struct PreparedForeignKey<'a> {
 /// Same order and errors as `ConstraintManager::validate_tuple_type`
 /// followed by `validate_tuple_content_constraints`.
 pub(crate) struct InsertContentPlan<'a, E: StorageEngine> {
+    db: &'a Database<E>,
     engine: &'a E,
     relation_name: String,
     relation_type: RelationType,
     type_constraints: Option<&'a HashMap<String, AttributeConstraints>>,
     check_constraints: Option<&'a CheckConstraints>,
     fk_constraints: Option<&'a ForeignKeyConstraints>,
-    prepared_fks: Vec<PreparedForeignKey<'a>>,
+    /// Foreign keys to other relvars, in declaration order.
+    other_fks: Vec<ForeignKeyCheck<'a>>,
     /// Foreign keys from the relation to itself. They are checked by
     /// [`validate_self_references`](Self::validate_self_references) once the
     /// whole batch is known, because a batch tuple may reference another
@@ -81,13 +188,14 @@ impl<'a, E: StorageEngine> InsertContentPlan<'a, E> {
     pub(crate) fn prepare(db: &'a Database<E>, relation_name: &str) -> Result<Self, DatabaseError> {
         let metadata = db.engine.get_relation_metadata(relation_name)?;
         Ok(Self {
+            db,
             engine: &db.engine,
             relation_name: relation_name.to_string(),
             relation_type: metadata.relation_type,
             type_constraints: db.constraints.get_type_constraints(relation_name),
             check_constraints: db.constraints.get_check_constraints(relation_name),
             fk_constraints: db.constraints.get_foreign_key_constraints(relation_name),
-            prepared_fks: Vec::new(),
+            other_fks: Vec::new(),
             self_referencing_fks: Vec::new(),
             fks_prepared: false,
         })
@@ -125,40 +233,43 @@ impl<'a, E: StorageEngine> InsertContentPlan<'a, E> {
             })?;
         }
 
-        // Load each referenced relation once per batch, on first use, and
-        // build one probe set per foreign key. Lazy so a load failure
-        // surfaces exactly where the old per-tuple loader raised it.
+        // Resolve each foreign key once per batch, on first use. A key to
+        // another relvar probes that relvar's key-index entry; only when the
+        // entry is absent is the referenced relation loaded into a probe
+        // set. Lazy so a load failure surfaces exactly where the old
+        // per-tuple loader raised it.
         if !self.fks_prepared {
             self.fks_prepared = true;
             if let Some(fk_constraints) = self.fk_constraints {
-                let mut prepared = Vec::with_capacity(fk_constraints.foreign_keys().len());
+                let mut other = Vec::with_capacity(fk_constraints.foreign_keys().len());
                 let mut self_referencing = Vec::new();
                 for fk in fk_constraints.foreign_keys() {
+                    let is_self = fk.referenced_relation_name() == self.relation_name;
+                    if !is_self && let Some(probe) = indexed_foreign_key(self.db, fk) {
+                        other.push(ForeignKeyCheck::Indexed(probe));
+                        continue;
+                    }
                     let referenced = self.engine.load_relation(fk.referenced_relation_name())?;
                     let referenced_keys = fk
                         .referenced_key_set(&referenced)
                         .map_err(|e| ConstraintManagerError::ForeignKeyViolation(e.to_string()))?;
-                    let target = if fk.referenced_relation_name() == self.relation_name {
-                        &mut self_referencing
-                    } else {
-                        &mut prepared
-                    };
-                    target.push(PreparedForeignKey {
+                    let prepared = PreparedForeignKey {
                         foreign_key: fk,
                         referenced_keys,
-                    });
+                    };
+                    if is_self {
+                        self_referencing.push(prepared);
+                    } else {
+                        other.push(ForeignKeyCheck::Loaded(prepared));
+                    }
                 }
-                self.prepared_fks = prepared;
+                self.other_fks = other;
                 self.self_referencing_fks = self_referencing;
             }
         }
 
-        for prepared in &self.prepared_fks {
-            if prepared
-                .foreign_key
-                .would_violate_against_set(tuple, &prepared.referenced_keys)
-                .map_err(|e| ConstraintManagerError::ForeignKeyViolation(e.to_string()))?
-            {
+        for check in &self.other_fks {
+            if check.would_violate(tuple)? {
                 return Err(DatabaseError::Constraint(
                     ConstraintManagerError::ForeignKeyViolation(
                         "Foreign key constraint violated".to_string(),
