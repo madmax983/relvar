@@ -35,6 +35,7 @@ use crate::error::DatabaseError;
 use crate::storage_engine::StorageEngine;
 use crate::types::RelationType;
 use crate::values::{ScalarValue, Tuple};
+use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::string::ToString;
 use alloc::vec::Vec;
@@ -46,7 +47,10 @@ use alloc::vec::Vec;
 /// set-membership probe instead of a full relation scan.
 struct PreparedForeignKey<'a> {
     foreign_key: &'a ForeignKey,
-    referenced_keys: HashSet<Vec<ScalarValue>>,
+    /// Borrowed from the database's key index when the referenced
+    /// attributes are a declared key (no relation load, no rebuild);
+    /// owned when built from the referenced relation.
+    referenced_keys: Cow<'a, HashSet<Vec<ScalarValue>>>,
 }
 
 /// Prepared per-batch validation state for heading, type, CHECK, and
@@ -58,6 +62,7 @@ struct PreparedForeignKey<'a> {
 /// followed by `validate_tuple_content_constraints`.
 pub(crate) struct InsertContentPlan<'a, E: StorageEngine> {
     engine: &'a E,
+    key_index: &'a KeyIndex,
     relation_name: String,
     relation_type: RelationType,
     type_constraints: Option<&'a HashMap<String, AttributeConstraints>>,
@@ -82,6 +87,7 @@ impl<'a, E: StorageEngine> InsertContentPlan<'a, E> {
         let metadata = db.engine.get_relation_metadata(relation_name)?;
         Ok(Self {
             engine: &db.engine,
+            key_index: &db.key_index,
             relation_name: relation_name.to_string(),
             relation_type: metadata.relation_type,
             type_constraints: db.constraints.get_type_constraints(relation_name),
@@ -134,11 +140,30 @@ impl<'a, E: StorageEngine> InsertContentPlan<'a, E> {
                 let mut prepared = Vec::with_capacity(fk_constraints.foreign_keys().len());
                 let mut self_referencing = Vec::new();
                 for fk in fk_constraints.foreign_keys() {
-                    let referenced = self.engine.load_relation(fk.referenced_relation_name())?;
-                    let referenced_keys = fk
-                        .referenced_key_set(&referenced)
-                        .map_err(|e| ConstraintManagerError::ForeignKeyViolation(e.to_string()))?;
-                    let target = if fk.referenced_relation_name() == self.relation_name {
+                    let self_referencing_fk = fk.referenced_relation_name() == self.relation_name;
+                    // The key index already holds the projection of the
+                    // referenced relation onto a declared key, which is
+                    // exactly the probe set. A self-referencing key is
+                    // extended with the batch, so it stays owned.
+                    let indexed = if self_referencing_fk {
+                        None
+                    } else {
+                        self.key_index.get(&(
+                            fk.referenced_relation_name().to_string(),
+                            fk.referenced_attributes().to_vec(),
+                        ))
+                    };
+                    let referenced_keys = match indexed {
+                        Some(keys) => Cow::Borrowed(keys),
+                        None => {
+                            let referenced =
+                                self.engine.load_relation(fk.referenced_relation_name())?;
+                            Cow::Owned(fk.referenced_key_set(&referenced).map_err(|e| {
+                                ConstraintManagerError::ForeignKeyViolation(e.to_string())
+                            })?)
+                        }
+                    };
+                    let target = if self_referencing_fk {
                         &mut self_referencing
                     } else {
                         &mut prepared
@@ -194,7 +219,7 @@ impl<'a, E: StorageEngine> InsertContentPlan<'a, E> {
                     })?;
                     values.push(value.clone());
                 }
-                prepared.referenced_keys.insert(values);
+                prepared.referenced_keys.to_mut().insert(values);
             }
             for tuple in batch {
                 if prepared

@@ -646,3 +646,44 @@ fn test_reverse_fk_map_consistent_through_drop_relvar() {
         .unwrap();
     assert_eq!(deleted, 1);
 }
+
+/// The FK probe set comes from the referenced relation's key index when
+/// PARENT has a declared key; the index must track deletes and rollbacks.
+#[test]
+fn test_foreign_key_probe_tracks_indexed_parent_changes() {
+    use crate::constraints::{ForeignKey, ForeignKeyConstraints, KeyConstraints, PrimaryKey};
+
+    let mut db = setup_parent_child_db();
+    let pk = PrimaryKey::new(vec!["id".to_string()]).unwrap();
+    db.set_key_constraints("PARENT", KeyConstraints::new().with_primary_key(pk))
+        .unwrap();
+    let fk = ForeignKey::new(
+        vec!["parent_id".to_string()],
+        "PARENT".to_string(),
+        vec!["id".to_string()],
+    )
+    .unwrap();
+    db.set_foreign_key_constraints("CHILD", ForeignKeyConstraints::new().with_foreign_key(fk))
+        .unwrap();
+
+    db.insert("PARENT", tuple! { id: 10i64, name: "Engineering" })
+        .unwrap();
+    db.insert("CHILD", tuple! { child_id: 1i64, parent_id: 10i64 })
+        .unwrap();
+
+    // A parent inserted in a transaction that rolls back is not referenceable.
+    db.begin().unwrap();
+    db.insert("PARENT", tuple! { id: 20i64, name: "Sales" })
+        .unwrap();
+    db.rollback().unwrap();
+    assert!(
+        db.insert("CHILD", tuple! { child_id: 2i64, parent_id: 20i64 })
+            .is_err()
+    );
+
+    // A parent inserted after the index was built is referenceable at once.
+    db.insert("PARENT", tuple! { id: 30i64, name: "Ops" })
+        .unwrap();
+    db.insert("CHILD", tuple! { child_id: 3i64, parent_id: 30i64 })
+        .unwrap();
+}

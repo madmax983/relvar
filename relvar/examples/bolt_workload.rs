@@ -73,7 +73,8 @@ fn main() {
         .unwrap();
 
     // phase 1: bulk load
-    db.bulk_insert("EMP", (0..n).map(|i| emp(i, depts)).collect()).unwrap();
+    db.bulk_insert("EMP", (0..n).map(|i| emp(i, depts)).collect())
+        .unwrap();
     // phase 2: single autocommit inserts
     for i in n..n + n / 10 {
         db.insert("EMP", emp(i, depts)).unwrap();
