@@ -147,6 +147,12 @@ pub use relvar_core::storage_engine::{InMemoryEngine, StorageEngine, StorageErro
 #[cfg(feature = "storage")]
 pub use relvar_storage::PersistentEngine;
 
+/// When the persistent engine checkpoints on its own (requires the
+/// `storage` feature). Set it with `PersistentEngine::set_auto_checkpoint`
+/// before handing the engine to [`Database::new`].
+#[cfg(feature = "storage")]
+pub use relvar_storage::persistent_engine::AutoCheckpoint;
+
 /// Block-device providers for the persistent engine (requires the
 /// `storage` feature): where its WAL, catalog and heaps live.
 #[cfg(feature = "storage")]
