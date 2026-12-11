@@ -5,6 +5,7 @@ members = [
     "relvar-storage",
     "relvar-storage-core",
     "relvar",
+    "xtask",
 ]
 
 [workspace.package]

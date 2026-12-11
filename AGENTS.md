@@ -123,8 +123,14 @@ cargo bench --benches
 ### Quick pre-commit command:
 
 ```bash
-cargo fmt && cargo clippy --all-targets --all-features -- -D warnings && cargo test --all-features
+cargo xtask ci
 ```
+
+This runs the same commands as CI's required jobs (fmt check, clippy, the
+release test suite, the release build and every `no_std` configuration).
+`cargo xtask --help` lists the other tasks (`verus`, `model-check`,
+`coverage`, `bench`, `docs`); see [xtask/README.md](xtask/README.md) and
+[ADR 0006](docs/adr/0006-ci-in-cargo-xtask.md).
 
 ## Code Standards
 

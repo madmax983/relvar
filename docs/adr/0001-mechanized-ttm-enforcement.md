@@ -99,7 +99,8 @@ which are small, stable and on hot paths.
 
 - A change to an operator's semantics must update the Verus model, the
   reference model and the code together, or CI goes red. That is intended.
-- Proofs are pinned to one Verus release, set in `verify.yml`. Upgrading
+- Proofs are pinned to one Verus release, set in `xtask/src/verus.rs`
+  (moved there from `verify.yml` by [ADR 0006](0006-ci-in-cargo-xtask.md)). Upgrading
   Verus is a deliberate change, because vstd's API moves between releases.
 - Several fixes changed the public API. For example, `project` and `rename`
   now return `Result`, because projecting onto or renaming a missing
