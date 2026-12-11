@@ -92,9 +92,10 @@ and proscription to its runtime enforcement, its proof and its tests, and
 [ADR 0001](docs/adr/0001-mechanized-ttm-enforcement.md) explains why the
 checks are layered this way.
 
-- **Verus proofs** live in `verify/verus/` and are checked by the `verify.yml`
-  workflow against a pinned Verus release. Never add `assume`, `admit`,
-  `external_body` or axioms; CI rejects them.
+- **Verus proofs** live in `verify/verus/` and are checked by
+  `cargo xtask verus` (the `verify.yml` workflow runs it) against the Verus
+  release pinned in `xtask/src/verus.rs`. Never add `assume`, `admit`,
+  `external_body` or axioms; the task rejects them before running Verus.
 - **Refinement tests** in `relvar-core/tests/ttm_refinement.rs` compare every
   algebra operator with a reference model built from the same definitions.
 - **Stateright model checks** drive the real code:
@@ -102,7 +103,8 @@ checks are layered this way.
     transactions and crash/reopen;
   - `relvar-storage/tests/ttm_model_check.rs` checks MVCC isolation and
     recovery.
-  - `RELVAR_MODEL_CHECK_DEPTH` sets how deep they search.
+  - `RELVAR_MODEL_CHECK_DEPTH` sets how deep they search;
+    `cargo xtask model-check` runs them at CI's deep bounds.
 - **Proscription 6 gate:** `relvar/tests/ttm_proscription_6.rs` fails if a
   public signature mentions a physical identifier.
 
@@ -150,8 +152,14 @@ cargo bench --benches
 ### Quick pre-commit command:
 
 ```bash
-cargo fmt && cargo clippy --all-targets --all-features -- -D warnings && cargo test --all-features
+cargo xtask ci
 ```
+
+This runs the same commands as CI's required jobs (fmt check, clippy, the
+release test suite, the release build and every `no_std` configuration).
+`cargo xtask --help` lists the other tasks (`verus`, `model-check`,
+`coverage`, `bench`, `docs`); see [xtask/README.md](xtask/README.md) and
+[ADR 0006](docs/adr/0006-ci-in-cargo-xtask.md).
 
 ## Code Standards
 

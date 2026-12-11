@@ -9,7 +9,8 @@ explains the approach.
 Where each kind of evidence lives:
 
 - **Proof:** a Verus lemma or theorem in `verify/verus/`. CI runs it on
-  every push (`verify.yml`, "Verus proofs"). No `assume`, `admit`,
+  every push (`verify.yml`, "Verus proofs", which runs `cargo xtask verus`;
+  run the same task locally). No `assume`, `admit`,
   `external_body` or axioms are allowed.
 - **Refinement:** a proptest property in `relvar-core/tests/ttm_refinement.rs`.
   It compares every algebra operator with a reference model written from

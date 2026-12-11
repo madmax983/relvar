@@ -1,0 +1,23 @@
+[package]
+name = "xtask"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "CI and developer tasks for the Relvar workspace (`cargo xtask <task>`)"
+
+[dependencies]
+# Only the modules the tasks use: every dependency here is compiled by
+# `cargo build --workspace` and `cargo test --all-features`.
+smop = { version = "0.4", default-features = false, features = [
+    "sh",
+    "fs",
+    "path",
+    "env",
+    "cli",
+    "re",
+] }
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
