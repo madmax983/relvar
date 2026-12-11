@@ -85,11 +85,10 @@ impl StorageEngine for CountingEngine {
     fn load_relation(&self, name: &str) -> Result<Relation, StorageError> {
         if name == self.watched {
             self.loads.fetch_add(1, Ordering::Relaxed);
-            if self
-                .fail_loads
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-                .is_ok()
-            {
+            // Tests are single-threaded: a plain load/store is enough.
+            let remaining = self.fail_loads.load(Ordering::Relaxed);
+            if remaining > 0 {
+                self.fail_loads.store(remaining - 1, Ordering::Relaxed);
                 return Err(StorageError::Relation("injected load failure".to_string()));
             }
         }
