@@ -55,6 +55,16 @@ enum Task {
     Verus,
     /// Stateright model checks at the deep bounds (job "Stateright model checks").
     ModelCheck,
+    /// Deterministic simulation testing over many seeds (job "Deterministic
+    /// simulation"). A failure prints the seed that replays it.
+    Dst {
+        /// How many seeds to run.
+        #[arg(long, default_value_t = tasks::DST_SEEDS)]
+        seeds: u64,
+        /// The first seed.
+        #[arg(long, default_value_t = 0)]
+        first_seed: u64,
+    },
     /// API docs into target/doc with an index page (workflow "Documentation").
     Docs,
 }
@@ -76,6 +86,7 @@ fn run(task: Task, root: &Path, dry_run: bool) -> Result<()> {
         Task::Coverage => tasks::coverage(),
         Task::Bench => tasks::bench(),
         Task::ModelCheck => tasks::model_check(),
+        Task::Dst { seeds, first_seed } => tasks::dst(seeds, first_seed),
         Task::Verus => return verus::run(root, &target_dir(root)?, dry_run),
         Task::Docs => {
             run_all(&tasks::docs(), root, dry_run)?;
@@ -120,6 +131,7 @@ mod tests {
             "bench",
             "verus",
             "model-check",
+            "dst",
             "docs",
         ] {
             Cli::try_parse_from(["cargo xtask", name]).expect(name);
@@ -128,6 +140,15 @@ mod tests {
             Cli::try_parse_from(["cargo xtask", "fmt", "--fix", "--dry-run"]).expect("fmt --fix");
         assert_eq!(cli.task, Task::Fmt { fix: true });
         assert!(cli.dry_run);
+        let cli = Cli::try_parse_from(["cargo xtask", "dst", "--seeds", "9", "--first-seed", "3"])
+            .expect("dst");
+        assert_eq!(
+            cli.task,
+            Task::Dst {
+                seeds: 9,
+                first_seed: 3
+            }
+        );
     }
 
     #[test]
@@ -144,6 +165,10 @@ mod tests {
             Task::Bench,
             Task::Verus,
             Task::ModelCheck,
+            Task::Dst {
+                seeds: 1,
+                first_seed: 0,
+            },
             Task::Docs,
         ] {
             run(task, &root, true).expect("dry run");
