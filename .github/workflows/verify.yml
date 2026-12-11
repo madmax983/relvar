@@ -16,7 +16,7 @@ env:
 # The Verus release and the Rust toolchain it needs are pinned in
 # xtask/src/verus.rs (bump them deliberately: vstd's API moves). Each job's
 # commands live in the xtask crate, so `cargo xtask verus` and
-# `cargo xtask model-check` run the same checks locally.
+# `cargo xtask model-check` and `cargo xtask dst` run the same checks locally.
 
 jobs:
   verus:
@@ -47,3 +47,17 @@ jobs:
       # Golden Rule on the real Database. See docs/ttm-invariants.md.
       - name: Stateright model checks (deep)
         run: cargo xtask model-check
+
+  dst:
+    name: Deterministic simulation (DST)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: Swatinem/rust-cache@v2
+      # The test suite runs 48 seeds; here 5000 fixed seeds run the engine
+      # on simulated disks that lose unflushed writes, tear WAL and catalog
+      # pages and fail I/O (ADR 0007). A failure prints the seed and the
+      # command that replays it exactly.
+      - name: Deterministic simulation (5000 seeds)
+        run: cargo xtask dst

@@ -55,7 +55,6 @@
 //! assert_eq!(metadata.relation_type, rel_type);
 //! ```
 
-use crate::collections::HashMap;
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -199,7 +198,7 @@ pub struct RelationMetadata {
 #[serde(from = "CatalogFile", into = "CatalogFile")]
 pub struct Catalog {
     /// Map from relation name to metadata.
-    relations: HashMap<String, RelationMetadata>,
+    relations: BTreeMap<String, RelationMetadata>,
     /// Constraints of the database.
     constraints: ConstraintCatalog,
 }
@@ -212,7 +211,7 @@ pub struct Catalog {
 /// database-wide constraints live in a field of their own.
 #[derive(Serialize, Deserialize)]
 struct CatalogFile {
-    relations: HashMap<String, RelationMetadata>,
+    relations: BTreeMap<String, RelationMetadata>,
     /// Per-relvar constraints (absent in catalogs written before
     /// constraints were persisted).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -261,7 +260,7 @@ impl Catalog {
     /// ```
     pub fn new() -> Self {
         Self {
-            relations: HashMap::new(),
+            relations: BTreeMap::new(),
             constraints: ConstraintCatalog::new(),
         }
     }

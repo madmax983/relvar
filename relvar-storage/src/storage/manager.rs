@@ -7,11 +7,11 @@
 //!
 //! It abstracts the physical storage details from the transaction management layer.
 
-use crate::collections::HashMap;
 use crate::mvcc::{DEFAULT_VERSION_POOL_CAPACITY, TransactionSnapshot, TxnPool, VersionPool};
 use crate::provider::{CATALOG_DEVICE, DefaultProvider, DeviceProvider};
 use crate::storage::{Catalog, CatalogError, HeapError, HeapFile};
 use crate::wal::TransactionId;
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -46,7 +46,7 @@ pub struct StorageManager<P: DeviceProvider = DefaultProvider> {
     /// System catalog containing relation metadata.
     catalog: Catalog,
     /// Open heap files, keyed by relation name.
-    heap_files: HashMap<String, HeapFile<P::Device>>,
+    heap_files: BTreeMap<String, HeapFile<P::Device>>,
     /// Caller-owned, fixed-capacity MVCC version pool.
     ///
     /// All versioned heap operations (`insert`/`scan`/`gc`) claim version
@@ -92,7 +92,7 @@ impl<P: DeviceProvider> StorageManager<P> {
         Ok(Self {
             catalog_device,
             catalog,
-            heap_files: HashMap::new(),
+            heap_files: BTreeMap::new(),
             version_pool,
             provider,
         })
@@ -278,10 +278,10 @@ impl<P: DeviceProvider> StorageManager<P> {
     fn get_or_open_heap_file<'a>(
         provider: &mut P,
         catalog: &Catalog,
-        heap_files: &'a mut HashMap<String, HeapFile<P::Device>>,
+        heap_files: &'a mut BTreeMap<String, HeapFile<P::Device>>,
         name: &str,
     ) -> Result<&'a mut HeapFile<P::Device>, StorageError> {
-        use crate::collections::Entry;
+        use alloc::collections::btree_map::Entry;
         // Fast path without allocating the key: every insert probes the
         // implicit key and then writes, so this runs twice per tuple.
         if heap_files.contains_key(name) {

@@ -157,6 +157,11 @@ mod device;
 // Named block devices for the engine (WAL, catalog, heaps).
 pub mod provider;
 
+/// Deterministic simulation of the storage medium, for testing (see
+/// ADR 0007).
+#[cfg(any(test, feature = "sim"))]
+pub mod sim;
+
 // HashMap/HashSet: std's with `std`, hashbrown's without.
 pub(crate) mod collections;
 
