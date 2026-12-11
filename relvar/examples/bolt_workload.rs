@@ -3,7 +3,7 @@
 //! Mixed OLTP-ish session on the persistent engine: bulk load with PK +
 //! CHECK + FK, single autocommit inserts, update, delete, full scans.
 //! Run: `cargo build --release --example bolt_workload` then
-//! `valgrind --tool=callgrind target/release/examples/bolt_workload`.
+//! `valgrind --tool=callgrind target/release/examples/bolt_workload [N_EMP] [N_DEPT]`.
 
 use relvar::constraints::{
     CheckConstraint, CheckConstraints, CmpOp, ConstraintExpression, ForeignKey,
@@ -12,11 +12,11 @@ use relvar::constraints::{
 use relvar::tuple;
 use relvar::{RelationType, ScalarType, ScalarValue, Tuple, TupleType};
 
-fn emp(i: i64) -> Tuple {
+fn emp(i: i64, depts: i64) -> Tuple {
     tuple! {
         emp_id: i,
         name: format!("Employee_{}", i),
-        dept_id: i % 100,
+        dept_id: i % depts,
         salary: 50000.0 + (i as f64 * 100.0)
     }
 }
@@ -26,6 +26,11 @@ fn main() {
         .nth(1)
         .and_then(|s| s.parse().ok())
         .unwrap_or(2000);
+    // Cardinality of the referenced relation DEPT (default 100).
+    let depts: i64 = std::env::args()
+        .nth(2)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(100);
     let dir = tempfile::tempdir().unwrap();
     let mut db = relvar::open(dir.path()).unwrap();
     let heading = TupleType::new()
@@ -36,7 +41,7 @@ fn main() {
     db.create_relvar("EMP", RelationType::new(heading)).unwrap();
     let dh = TupleType::new().with_attribute("id".to_string(), ScalarType::Int);
     db.create_relvar("DEPT", RelationType::new(dh)).unwrap();
-    db.bulk_insert("DEPT", (0..100).map(|i| tuple! { id: i as i64 }).collect())
+    db.bulk_insert("DEPT", (0..depts).map(|i| tuple! { id: i }).collect())
         .unwrap();
     // A foreign key references a declared key of DEPT.
     let dept_pk = PrimaryKey::new(vec!["id".to_string()]).unwrap();
@@ -68,10 +73,11 @@ fn main() {
         .unwrap();
 
     // phase 1: bulk load
-    db.bulk_insert("EMP", (0..n).map(emp).collect()).unwrap();
+    db.bulk_insert("EMP", (0..n).map(|i| emp(i, depts)).collect())
+        .unwrap();
     // phase 2: single autocommit inserts
     for i in n..n + n / 10 {
-        db.insert("EMP", emp(i)).unwrap();
+        db.insert("EMP", emp(i, depts)).unwrap();
     }
     // phase 3: scans
     for _ in 0..5 {
