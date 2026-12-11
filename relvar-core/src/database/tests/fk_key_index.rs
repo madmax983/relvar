@@ -29,6 +29,14 @@ struct CountingEngine {
     /// Fail every `insert_tuple` once this many inserts have succeeded.
     fail_inserts_after: Option<usize>,
     inserts: usize,
+    /// Fail this many of the next loads of the watched relvar.
+    fail_loads: AtomicUsize,
+    /// Fail every `store_relation`.
+    fail_stores: bool,
+    /// Fail commits; the engine rolls the transaction back.
+    fail_commits: bool,
+    /// Fail rollbacks; the engine keeps (commits) the transaction's writes.
+    fail_rollbacks: bool,
 }
 
 impl CountingEngine {
@@ -39,6 +47,10 @@ impl CountingEngine {
             loads: AtomicUsize::new(0),
             fail_inserts_after: None,
             inserts: 0,
+            fail_loads: AtomicUsize::new(0),
+            fail_stores: false,
+            fail_commits: false,
+            fail_rollbacks: false,
         }
     }
 }
@@ -73,11 +85,21 @@ impl StorageEngine for CountingEngine {
     fn load_relation(&self, name: &str) -> Result<Relation, StorageError> {
         if name == self.watched {
             self.loads.fetch_add(1, Ordering::Relaxed);
+            if self
+                .fail_loads
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Err(StorageError::Relation("injected load failure".to_string()));
+            }
         }
         self.inner.load_relation(name)
     }
 
     fn store_relation(&mut self, name: &str, relation: &Relation) -> Result<(), StorageError> {
+        if self.fail_stores {
+            return Err(StorageError::Relation("injected store failure".to_string()));
+        }
         self.inner.store_relation(name, relation)
     }
 
@@ -103,10 +125,22 @@ impl StorageEngine for CountingEngine {
     }
 
     fn commit_transaction(&mut self, snapshot: Self::Snapshot) -> Result<(), StorageError> {
+        if self.fail_commits {
+            self.inner.rollback_transaction(snapshot)?;
+            return Err(StorageError::Relation(
+                "injected commit failure".to_string(),
+            ));
+        }
         self.inner.commit_transaction(snapshot)
     }
 
     fn rollback_transaction(&mut self, snapshot: Self::Snapshot) -> Result<(), StorageError> {
+        if self.fail_rollbacks {
+            self.inner.commit_transaction(snapshot)?;
+            return Err(StorageError::Relation(
+                "injected rollback failure".to_string(),
+            ));
+        }
         self.inner.rollback_transaction(snapshot)
     }
 }
@@ -390,5 +424,145 @@ fn self_referencing_foreign_key_still_sees_the_batch() {
         .unwrap();
     assert!(is_fk_violation(
         &db.insert("NODE", tuple! { id: 4i64, parent: 9i64 })
+    ));
+}
+
+// --- Fallback and failure paths -----------------------------------------
+
+fn has_dept_entry<E: StorageEngine>(db: &Database<E>) -> bool {
+    db.key_index.keys().any(|(name, _)| name == "DEPT")
+}
+
+#[test]
+fn failed_warm_falls_back_to_loading_the_referenced_relvar() {
+    let mut db = counting_dept_emp();
+    db.insert("DEPT", tuple! { dept_id: 1i64 }).unwrap();
+
+    // Warming fails once; the plan then loads DEPT itself and decides
+    // against the loaded set.
+    db.key_index.clear();
+    db.engine.fail_loads.store(1, Ordering::Relaxed);
+    db.insert("EMP", tuple! { emp_id: 1i64, dept_id: 1i64 })
+        .unwrap();
+
+    db.key_index.clear();
+    db.engine.fail_loads.store(1, Ordering::Relaxed);
+    let result = db.insert("EMP", tuple! { emp_id: 2i64, dept_id: 9i64 });
+    assert!(is_fk_violation(&result));
+}
+
+#[test]
+fn failed_warm_and_failed_load_surface_the_storage_error() {
+    let mut db = counting_dept_emp();
+    db.insert("DEPT", tuple! { dept_id: 1i64 }).unwrap();
+    db.key_index.clear();
+    db.engine.fail_loads.store(2, Ordering::Relaxed);
+    let result = db.insert("EMP", tuple! { emp_id: 1i64, dept_id: 1i64 });
+    assert!(matches!(result, Err(DatabaseError::Storage(_))));
+}
+
+#[test]
+fn failed_commit_drops_the_entry_and_keeps_targets_exact() {
+    let mut db = counting_dept_emp();
+    db.insert("DEPT", tuple! { dept_id: 1i64 }).unwrap();
+    db.engine.fail_commits = true;
+    // An autocommit bulk insert runs in its own engine transaction.
+    let result = db.bulk_insert("DEPT", vec![tuple! { dept_id: 2i64 }]);
+    assert!(matches!(result, Err(DatabaseError::Storage(_))));
+    assert!(!has_dept_entry(&db));
+    db.engine.fail_commits = false;
+
+    assert!(is_fk_violation(
+        &db.insert("EMP", tuple! { emp_id: 1i64, dept_id: 2i64 })
+    ));
+    db.insert("EMP", tuple! { emp_id: 2i64, dept_id: 1i64 })
+        .unwrap();
+}
+
+#[test]
+fn failed_undo_drops_the_entry_and_keeps_targets_exact() {
+    let mut db = counting_dept_emp();
+    db.insert("DEPT", tuple! { dept_id: 1i64 }).unwrap();
+    db.add_assertion(DatabaseAssertion::new(
+        "no_dept_2",
+        "DEPT never holds 2",
+        |db: &mut Database<CountingEngine>| {
+            !db.query("DEPT")
+                .unwrap()
+                .tuples()
+                .any(|t| t.get("dept_id") == Some(&ScalarValue::Int(2)))
+        },
+    ))
+    .unwrap();
+    db.engine.fail_rollbacks = true;
+    // The assertion rejects the insert, but the undo fails and the write
+    // stays: the index must not keep claiming DEPT lacks 2.
+    let result = db.insert("DEPT", tuple! { dept_id: 2i64 });
+    assert!(matches!(result, Err(DatabaseError::Storage(_))));
+    assert!(!has_dept_entry(&db));
+    db.engine.fail_rollbacks = false;
+    assert!(db.remove_assertion("no_dept_2").unwrap());
+
+    db.insert("EMP", tuple! { emp_id: 1i64, dept_id: 2i64 })
+        .unwrap();
+}
+
+#[test]
+fn failed_single_insert_drops_the_entry() {
+    let mut db = counting_dept_emp();
+    db.insert("DEPT", tuple! { dept_id: 1i64 }).unwrap();
+    db.engine.fail_inserts_after = Some(db.engine.inserts);
+    assert!(db.insert("DEPT", tuple! { dept_id: 2i64 }).is_err());
+    assert!(!has_dept_entry(&db));
+    db.engine.fail_inserts_after = None;
+    assert!(is_fk_violation(
+        &db.insert("EMP", tuple! { emp_id: 1i64, dept_id: 2i64 })
+    ));
+}
+
+#[test]
+fn failed_delete_and_update_writes_drop_the_entry() {
+    let mut db = counting_dept_emp();
+    db.insert("DEPT", tuple! { dept_id: 1i64 }).unwrap();
+    db.engine.fail_stores = true;
+
+    let deleted = db.delete("DEPT", |_| true);
+    assert!(matches!(deleted, Err(DatabaseError::Storage(_))));
+    assert!(!has_dept_entry(&db));
+
+    // Inserting into DEPT rebuilds its entry (inserts do not store whole
+    // relations, so they still succeed).
+    db.insert("DEPT", tuple! { dept_id: 3i64 }).unwrap();
+    assert!(has_dept_entry(&db));
+    let updated = db.update(
+        "DEPT",
+        |t| t.get("dept_id") == Some(&ScalarValue::Int(3)),
+        |_| tuple! { dept_id: 5i64 },
+    );
+    assert!(matches!(updated, Err(DatabaseError::Storage(_))));
+    assert!(!has_dept_entry(&db));
+
+    db.engine.fail_stores = false;
+    db.insert("EMP", tuple! { emp_id: 1i64, dept_id: 3i64 })
+        .unwrap();
+    assert!(is_fk_violation(
+        &db.insert("EMP", tuple! { emp_id: 2i64, dept_id: 5i64 })
+    ));
+}
+
+#[test]
+fn failed_multiple_assignment_write_drops_the_entries() {
+    use crate::database::Assignment;
+    let mut db = counting_dept_emp();
+    db.insert("DEPT", tuple! { dept_id: 1i64 }).unwrap();
+    let mut extra = db.query("DEPT").unwrap();
+    extra.insert(tuple! { dept_id: 2i64 }).unwrap();
+    db.engine.fail_stores = true;
+    let result = db.multiple_assign([("DEPT", Assignment::Replace(extra))]);
+    assert!(matches!(result, Err(DatabaseError::Storage(_))));
+    assert!(!has_dept_entry(&db));
+    db.engine.fail_stores = false;
+    assert!(is_fk_violation(
+        &db.insert("EMP", tuple! { emp_id: 1i64, dept_id: 2i64 })
     ));
 }
