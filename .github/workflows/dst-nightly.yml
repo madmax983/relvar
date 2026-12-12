@@ -1,0 +1,57 @@
+name: Nightly DST
+
+# Deterministic simulation testing over a new range of seeds every night
+# (ADR 0007). `cargo xtask dst --nightly` runs 20000 seeds starting at
+# (UTC days since 1970) x 20000, so no seed repeats and each night's range
+# is in the log. A failure files a GitHub issue labelled `dst-nightly` with
+# every failing seed and the command that replays it, or comments on the
+# one already open.
+
+on:
+  schedule:
+    - cron: "17 7 * * *"
+  workflow_dispatch:
+    inputs:
+      first_seed:
+        description: "Run 20000 seeds from this one instead of tonight's range"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  issues: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  dst:
+    name: Nightly DST (rotating seeds)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Deterministic simulation
+        env:
+          FIRST_SEED: ${{ inputs.first_seed }}
+          RELVAR_DST_REPORT: dst-report.md
+        run: |
+          if [ -n "$FIRST_SEED" ]; then
+            cargo xtask dst --seeds 20000 --first-seed "$FIRST_SEED"
+          else
+            cargo xtask dst --nightly
+          fi
+      - name: File an issue
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: .github/scripts/file-dst-issue.sh
+      - name: Keep the report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dst-report
+          path: dst-report.md
+          if-no-files-found: ignore

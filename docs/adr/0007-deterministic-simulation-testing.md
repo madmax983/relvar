@@ -130,6 +130,32 @@ again.
 - The harness checks durability and atomicity, not isolation. It stays
   exact only because its transactions write disjoint keys. A workload with
   conflicts needs the snapshot-isolation model from `ttm_model_check.rs`.
-- Rotating seeds in CI (a new range on every run) would explore more, but
-  a red build would then depend on the run number. The job uses fixed
-  seeds. Larger sweeps run locally with `--first-seed`.
+- PR CI uses fixed seeds, so a red build never depends on the run.
+  Exploration happens nightly (below).
+
+## Nightly rotating seeds
+
+Added 2026-12-12. `.github/workflows/dst-nightly.yml` runs
+`cargo xtask dst --nightly` every night: 20000 seeds starting at
+`(UTC days since 1970) × 20000`, so each night covers a range no earlier
+run covered, and the range is printed in the log. A manual run takes a
+`first_seed` input instead.
+
+When the run fails, `.github/scripts/file-dst-issue.sh` files an issue
+labelled `dst-nightly`. The issue holds the harness's report: each
+failing seed, its message and the last steps before it, and the
+`RELVAR_DST_SEED=…` command that replays it. If an issue with that label
+is already open, the script comments on it instead, so a failure that
+persists stays one issue. If the run fails before DST reports anything
+(a build error, say), the issue says so and links the run.
+`RELVAR_DST_REPORT` sets where the harness writes the report.
+
+The first rotating range turned up five seeds that ended with "WAL
+restart left the log indeterminate". An automatic checkpoint had failed at
+the WAL restart's commit point (the header write or its sync). By design
+(`WalManager::restart`), the engine then refuses every operation until it
+is reopened, because the device may hold either log. That is fail-stop,
+not data loss: each seed recovered correctly once reopened. The harness
+now treats that error, after a failed automatic checkpoint, as the fault
+it comes from. The engine's docs no longer claim that the next transaction
+end simply retries in that case.

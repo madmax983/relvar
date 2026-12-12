@@ -110,7 +110,9 @@ checks are layered this way.
   seeded workloads on the real engine over `relvar_storage::sim`'s
   simulated disks (lost and torn unflushed writes, I/O errors, crashes
   during recovery). `cargo xtask dst` runs CI's 5000 seeds; a failure
-  prints `RELVAR_DST_SEED=<n>`, which replays it exactly.
+  prints `RELVAR_DST_SEED=<n>`, which replays it exactly. A nightly
+  workflow sweeps a new 20000-seed range each night and files a
+  `dst-nightly` issue with the replay commands when one fails.
 - **Proscription 6 gate:** `relvar/tests/ttm_proscription_6.rs` fails if a
   public signature mentions a physical identifier.
 

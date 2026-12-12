@@ -527,7 +527,11 @@ impl<P: DeviceProvider> PersistentEngine<P> {
     /// returns its own outcome. A failed checkpoint leaves a database that
     /// reopens correctly (see [`checkpoint`](Self::checkpoint)) and the
     /// next quiescent transaction end tries again; this reports why the
-    /// log has not shrunk.
+    /// log has not shrunk. One failure is fatal until the engine is
+    /// reopened: if the WAL restart fails while switching to the new log
+    /// (its header write or sync), the device may hold either log, and
+    /// every later operation fails with "WAL restart left the log
+    /// indeterminate" until the database is opened again.
     pub fn take_auto_checkpoint_error(&mut self) -> Option<StorageError> {
         self.auto_checkpoint_error.take()
     }
