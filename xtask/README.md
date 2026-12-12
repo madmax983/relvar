@@ -17,6 +17,7 @@ tasks, so a task that passes locally runs the same commands CI runs. See
 | `cargo xtask bench` | Benchmarks | writes `<suite>-output.txt` |
 | `cargo xtask verus` | Verus proofs | downloads the pinned Verus into `target/verus/` |
 | `cargo xtask model-check` | Stateright model checks (deep) | |
+| `cargo xtask dst [--seeds N] [--first-seed S]` | Deterministic simulation | 5000 seeds by default; see ADR 0007 |
 | `cargo xtask docs` | Documentation | `target/doc` with an index page |
 
 `--dry-run` prints a task's commands without running them.

@@ -105,6 +105,12 @@ checks are layered this way.
     recovery.
   - `RELVAR_MODEL_CHECK_DEPTH` sets how deep they search;
     `cargo xtask model-check` runs them at CI's deep bounds.
+- **Deterministic simulation testing** (`relvar-storage/tests/dst.rs`,
+  [ADR 0007](docs/adr/0007-deterministic-simulation-testing.md)) runs
+  seeded workloads on the real engine over `relvar_storage::sim`'s
+  simulated disks (lost and torn unflushed writes, I/O errors, crashes
+  during recovery). `cargo xtask dst` runs CI's 5000 seeds; a failure
+  prints `RELVAR_DST_SEED=<n>`, which replays it exactly.
 - **Proscription 6 gate:** `relvar/tests/ttm_proscription_6.rs` fails if a
   public signature mentions a physical identifier.
 

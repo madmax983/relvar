@@ -217,6 +217,32 @@ pub fn model_check() -> Vec<Step> {
     ]
 }
 
+/// Seeds `cargo xtask dst` runs by default (about 30 s in release mode).
+pub const DST_SEEDS: u64 = 5_000;
+
+/// Deterministic simulation testing (ADR 0007): the engine on simulated
+/// disks that lose unflushed writes, tear pages and fail I/O, one seeded
+/// workload per seed from `first_seed`. The test suite runs 48 seeds; this
+/// runs `seeds`. A failure prints the seed and the command that replays it.
+pub fn dst(seeds: u64, first_seed: u64) -> Vec<Step> {
+    vec![
+        Step::cargo(&[
+            "test",
+            "--release",
+            "-p",
+            "relvar-storage",
+            "--features",
+            "sim",
+            "--test",
+            "dst",
+            "--",
+            "--nocapture",
+        ])
+        .env("RELVAR_DST_SEEDS", seeds.to_string())
+        .env("RELVAR_DST_FIRST_SEED", first_seed.to_string()),
+    ]
+}
+
 /// API docs for the database crates (not the xtask).
 pub fn docs() -> Vec<Step> {
     vec![Step::cargo(&[
@@ -343,6 +369,22 @@ mod tests {
             [
                 "RELVAR_MODEL_CHECK_DEPTH=7 cargo test --release -p relvar-storage --test ttm_model_check -- --nocapture",
                 "RELVAR_MODEL_CHECK_DEPTH=5 cargo test --release -p relvar --test ttm_golden_rule_model_check -- --nocapture",
+            ]
+        );
+    }
+
+    #[test]
+    fn dst_sweeps_the_requested_seeds() {
+        assert_eq!(
+            lines(&dst(DST_SEEDS, 0)),
+            [
+                "RELVAR_DST_SEEDS=5000 RELVAR_DST_FIRST_SEED=0 cargo test --release -p relvar-storage --features sim --test dst -- --nocapture"
+            ]
+        );
+        assert_eq!(
+            lines(&dst(10, 7)),
+            [
+                "RELVAR_DST_SEEDS=10 RELVAR_DST_FIRST_SEED=7 cargo test --release -p relvar-storage --features sim --test dst -- --nocapture"
             ]
         );
     }
