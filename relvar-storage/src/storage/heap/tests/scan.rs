@@ -516,13 +516,12 @@ fn test_heap_scan_mid_stream_corruption() -> Result<(), Box<dyn std::error::Erro
         file.sync_all()?;
     }
 
-    // 4. Verify scan fails gracefully
+    // 4. Verify scan fails loudly: the page's checksum no longer matches
+    // (issue #1266: corrupt pages are errors, never wrong data)
     let result = heap.scan();
-    assert!(result.is_err());
-    // Should be a slotted-page error because postcard will fail to deserialize garbage
     match result {
-        Err(HeapError::Slotted(SlottedError::Serialization(_))) => {}
-        _ => panic!("Expected Slotted error, got {:?}", result),
+        Err(HeapError::Page(PageError::ChecksumMismatch { page_id: 1 })) => {}
+        _ => panic!("Expected a checksum error on page 1, got {:?}", result),
     }
 
     Ok(())
@@ -927,7 +926,7 @@ fn test_read_tuple_integer_overflow() {
     file.read_exact(&mut page_data).unwrap();
 
     // Find and corrupt the slot directory
-    let mut slotted_page: SlottedPage = postcard::from_bytes(&page_data[5..]).unwrap();
+    let mut slotted_page = read_legacy_dir(&page_data);
 
     // Corrupt the first slot
     if !slotted_page.slots.is_empty() {
@@ -943,8 +942,7 @@ fn test_read_tuple_integer_overflow() {
     }
 
     // Write it back
-    let new_data = postcard::to_allocvec(&slotted_page).unwrap();
-    page_data[5..5 + new_data.len()].copy_from_slice(&new_data);
+    plant_legacy_dir(&mut page_data, &slotted_page);
 
     file.seek(SeekFrom::Start(0)).unwrap();
     file.write_all(&page_data).unwrap();
@@ -956,13 +954,9 @@ fn test_read_tuple_integer_overflow() {
         slot: 0,
     });
 
-    match result {
-        Err(HeapError::Page(crate::storage::PageError::Serialization(msg)))
-            if msg.contains("Page data length") => {}
-        Err(HeapError::Serialization(msg))
-            if msg.contains("Tuple end offset overflow") || msg.contains("Page data length") => {}
-        other => panic!("Expected Tuple end offset overflow error, got: {:?}", other),
-    }
+    // The checksum is intact, so the heap's own slot validation must
+    // catch the planted directory.
+    assert_corrupt_slot(result);
 }
 
 #[test]
@@ -986,7 +980,7 @@ fn test_read_tuple_out_of_bounds() {
     file.read_exact(&mut page_data).unwrap();
 
     // Find and corrupt the slot directory
-    let mut slotted_page: SlottedPage = postcard::from_bytes(&page_data[5..]).unwrap();
+    let mut slotted_page = read_legacy_dir(&page_data);
 
     // Corrupt the first slot
     if !slotted_page.slots.is_empty() {
@@ -1002,8 +996,7 @@ fn test_read_tuple_out_of_bounds() {
     }
 
     // Write it back
-    let new_data = postcard::to_allocvec(&slotted_page).unwrap();
-    page_data[5..5 + new_data.len()].copy_from_slice(&new_data);
+    plant_legacy_dir(&mut page_data, &slotted_page);
 
     file.seek(SeekFrom::Start(0)).unwrap();
     file.write_all(&page_data).unwrap();
@@ -1015,14 +1008,9 @@ fn test_read_tuple_out_of_bounds() {
         slot: 0,
     });
 
-    match result {
-        Err(HeapError::Page(crate::storage::PageError::Serialization(msg)))
-            if msg.contains("Page data length") => {}
-        Err(HeapError::Serialization(msg))
-            if msg.contains("Corrupted slot points outside page data")
-                || msg.contains("Page data length") => {}
-        other => panic!("Expected Corrupted slot error, got: {:?}", other),
-    }
+    // The checksum is intact, so the heap's own slot validation must
+    // catch the planted directory.
+    assert_corrupt_slot(result);
 }
 
 #[test]
@@ -1051,7 +1039,7 @@ fn test_read_tuple_versioned_integer_overflow() {
     file.read_exact(&mut page_data).unwrap();
 
     // Find slot dir and corrupt
-    let mut versioned_page: VersionedSlottedPage = postcard::from_bytes(&page_data[5..]).unwrap();
+    let mut versioned_page = read_versioned_dir(&page_data);
     if !versioned_page.slots.is_empty() {
         if let Some(slot) = versioned_page.slots[0].as_mut() {
             slot.offset = u32::MAX;
@@ -1067,8 +1055,7 @@ fn test_read_tuple_versioned_integer_overflow() {
         }));
     }
 
-    let new_dir = postcard::to_allocvec(&versioned_page).unwrap();
-    page_data[5..5 + new_dir.len()].copy_from_slice(&new_dir);
+    plant_versioned_dir(&mut page_data, &versioned_page);
 
     file.seek(SeekFrom::Start(0)).unwrap();
     file.write_all(&page_data).unwrap();
@@ -1080,13 +1067,9 @@ fn test_read_tuple_versioned_integer_overflow() {
         slot: 0,
     });
 
-    match result {
-        Err(HeapError::Page(crate::storage::PageError::Serialization(msg)))
-            if msg.contains("Page data length") => {}
-        Err(HeapError::Serialization(msg))
-            if msg.contains("Tuple end offset overflow") || msg.contains("Page data length") => {}
-        other => panic!("Expected Tuple end offset overflow error, got: {:?}", other),
-    }
+    // The checksum is intact, so the heap's own slot validation must
+    // catch the planted directory.
+    assert_corrupt_slot(result);
 }
 
 #[test]
@@ -1115,7 +1098,7 @@ fn test_read_tuple_versioned_out_of_bounds() {
     file.read_exact(&mut page_data).unwrap();
 
     // Find slot dir and corrupt
-    let mut versioned_page: VersionedSlottedPage = postcard::from_bytes(&page_data[5..]).unwrap();
+    let mut versioned_page = read_versioned_dir(&page_data);
     if !versioned_page.slots.is_empty() {
         if let Some(slot) = versioned_page.slots[0].as_mut() {
             slot.offset = PAGE_SIZE as u32 - 10;
@@ -1131,8 +1114,7 @@ fn test_read_tuple_versioned_out_of_bounds() {
         }));
     }
 
-    let new_dir = postcard::to_allocvec(&versioned_page).unwrap();
-    page_data[5..5 + new_dir.len()].copy_from_slice(&new_dir);
+    plant_versioned_dir(&mut page_data, &versioned_page);
 
     file.seek(SeekFrom::Start(0)).unwrap();
     file.write_all(&page_data).unwrap();
@@ -1144,14 +1126,9 @@ fn test_read_tuple_versioned_out_of_bounds() {
         slot: 0,
     });
 
-    match result {
-        Err(HeapError::Page(crate::storage::PageError::Serialization(msg)))
-            if msg.contains("Page data length") => {}
-        Err(HeapError::Serialization(msg))
-            if msg.contains("Corrupted slot points outside page data")
-                || msg.contains("Page data length") => {}
-        other => panic!("Expected Corrupted slot error, got: {:?}", other),
-    }
+    // The checksum is intact, so the heap's own slot validation must
+    // catch the planted directory.
+    assert_corrupt_slot(result);
 }
 
 #[test]
@@ -1180,7 +1157,7 @@ fn test_scan_visible_integer_overflow() {
     file.read_exact(&mut page_data).unwrap();
 
     // Find slot dir and corrupt
-    let mut versioned_page: VersionedSlottedPage = postcard::from_bytes(&page_data[5..]).unwrap();
+    let mut versioned_page = read_versioned_dir(&page_data);
     if !versioned_page.slots.is_empty() {
         if let Some(slot) = versioned_page.slots[0].as_mut() {
             slot.offset = u32::MAX;
@@ -1196,8 +1173,7 @@ fn test_scan_visible_integer_overflow() {
         }));
     }
 
-    let new_dir = postcard::to_allocvec(&versioned_page).unwrap();
-    page_data[5..5 + new_dir.len()].copy_from_slice(&new_dir);
+    plant_versioned_dir(&mut page_data, &versioned_page);
 
     file.seek(SeekFrom::Start(0)).unwrap();
     file.write_all(&page_data).unwrap();
@@ -1215,13 +1191,9 @@ fn test_scan_visible_integer_overflow() {
         &fx.committed,
     );
 
-    match result {
-        Err(HeapError::Page(crate::storage::PageError::Serialization(msg)))
-            if msg.contains("Page data length") => {}
-        Err(HeapError::Serialization(msg))
-            if msg.contains("Tuple end offset overflow") || msg.contains("Page data length") => {}
-        other => panic!("Expected Tuple end offset overflow error, got: {:?}", other),
-    }
+    // The checksum is intact, so the heap's own slot validation must
+    // catch the planted directory.
+    assert_corrupt_slot(result);
 }
 
 #[test]
@@ -1250,7 +1222,7 @@ fn test_scan_visible_out_of_bounds() {
     file.read_exact(&mut page_data).unwrap();
 
     // Find slot dir and corrupt
-    let mut versioned_page: VersionedSlottedPage = postcard::from_bytes(&page_data[5..]).unwrap();
+    let mut versioned_page = read_versioned_dir(&page_data);
     if !versioned_page.slots.is_empty() {
         if let Some(slot) = versioned_page.slots[0].as_mut() {
             // Set offset + length to > PAGE_SIZE but < u32::MAX to hit out-of-bounds branch
@@ -1267,8 +1239,7 @@ fn test_scan_visible_out_of_bounds() {
         }));
     }
 
-    let new_dir = postcard::to_allocvec(&versioned_page).unwrap();
-    page_data[5..5 + new_dir.len()].copy_from_slice(&new_dir);
+    plant_versioned_dir(&mut page_data, &versioned_page);
 
     file.seek(SeekFrom::Start(0)).unwrap();
     file.write_all(&page_data).unwrap();
@@ -1286,14 +1257,9 @@ fn test_scan_visible_out_of_bounds() {
         &fx.committed,
     );
 
-    match result {
-        Err(HeapError::Page(crate::storage::PageError::Serialization(msg)))
-            if msg.contains("Page data length") => {}
-        Err(HeapError::Serialization(msg))
-            if msg.contains("Corrupted slot points outside page data")
-                || msg.contains("Page data length") => {}
-        other => panic!("Expected Corrupted slot error, got: {:?}", other),
-    }
+    // The checksum is intact, so the heap's own slot validation must
+    // catch the planted directory.
+    assert_corrupt_slot(result);
 }
 
 // --- GC Tests moved from mvcc/gc.rs ---

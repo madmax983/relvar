@@ -33,7 +33,8 @@
 //! operation is followed by a crash: like a database that panics on an
 //! I/O error, the harness does not trust in-memory state the disk has
 //! diverged from. Faults that do not fail an operation (a failed automatic
-//! checkpoint) are carried on from, and must do no harm.
+//! checkpoint) are carried on from, and must do no harm, unless the engine
+//! says it needs a reopen.
 //!
 //! Knobs (all optional):
 //!
@@ -41,9 +42,7 @@
 //!   dst` runs thousands);
 //! - `RELVAR_DST_FIRST_SEED`: the first seed (default 0);
 //! - `RELVAR_DST_SEED`: run this one seed only, to replay a failure;
-//! - `RELVAR_DST_STEPS`: workload steps per seed (default 250);
-//! - `RELVAR_DST_TEAR_HEAPS`: let crashes tear heap pages too, not just
-//!   WAL and catalog pages (fails today: issue #1266).
+//! - `RELVAR_DST_STEPS`: workload steps per seed (default 250).
 //!
 //! A failure names its seed and the line that replays it.
 
@@ -117,17 +116,22 @@ enum Profile {
     IoErrors,
     /// Plus Linux `fsync` semantics: a failed flush drops dirty data.
     FsyncDrops,
-    /// Power failures that tear WAL and catalog pages.
-    TornLog,
+    /// Power failures that tear pages on every device: WAL, catalog,
+    /// heaps and their page journals (ADR 0008, issue #1266).
+    TornPages,
+    /// Torn pages, and a failed flush drops dirty data as Linux `fsync`
+    /// does.
+    TornPagesFsyncDrops,
 }
 
 impl Profile {
     fn of(seed: u64) -> Self {
-        match seed % 4 {
+        match seed % 5 {
             0 => Self::Crashes,
             1 => Self::IoErrors,
             2 => Self::FsyncDrops,
-            _ => Self::TornLog,
+            3 => Self::TornPages,
+            _ => Self::TornPagesFsyncDrops,
         }
     }
 
@@ -144,16 +148,18 @@ impl Profile {
                     config.flush_failure = FlushFailure::DropDirty;
                 }
             }
-            Self::TornLog => {
+            Self::TornPages | Self::TornPagesFsyncDrops => {
                 config.torn_write_bp = 5_000;
-                // Heap pages have no checksum or torn-page protection, so
-                // the sweep assumes 4 KiB atomic heap writes. Set
-                // RELVAR_DST_TEAR_HEAPS=1 to tear them too (issue #1266).
-                config.tear_scope = if std::env::var_os("RELVAR_DST_TEAR_HEAPS").is_some() {
-                    TearScope::Every
-                } else {
-                    TearScope::LogAndCatalog
-                };
+                config.tear_scope = TearScope::Every;
+                // A failed flush, then the crash that follows any fault, is
+                // a power failure in the middle of an fsync: what tears a
+                // page the engine rewrites in place. Heap writes reach the
+                // device only during a flush (their page journal batches
+                // them), so without this no heap page is ever in flight.
+                config.flush_error_bp = 300;
+                if matches!(self, Self::TornPagesFsyncDrops) {
+                    config.flush_failure = FlushFailure::DropDirty;
+                }
             }
         }
         config
@@ -598,12 +604,19 @@ impl Sim {
     }
 
     /// A failed automatic checkpoint does not fail the transaction end it
-    /// follows: carry on, and let later checks find any harm.
+    /// follows: carry on, and let later checks find any harm. If it failed
+    /// at the log switch, the engine refuses everything until a reopen
+    /// (ADR 0003) and says so: crash, as after any fault that fails an
+    /// operation.
     fn check_auto_checkpoint(&mut self) {
         if let Some(engine) = self.engine.as_mut()
             && let Some(error) = engine.take_auto_checkpoint_error()
         {
+            let needs_reopen = engine.needs_reopen();
             self.note(format!("  automatic checkpoint failed: {error}"));
+            if needs_reopen {
+                self.crash_and_recover("automatic checkpoint left the log indeterminate");
+            }
         }
     }
 

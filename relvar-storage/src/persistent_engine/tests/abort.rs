@@ -8,11 +8,11 @@ use tempfile::TempDir;
 /// Counts the live version slots on page 0 of `<dir>/TEST.heap` by decoding
 /// the page image straight from the file. This lets these tests observe
 /// physical garbage collection without touching private engine state: heap
-/// pages are `PAGE_SIZE` blocks framed as `[u64 len][page data]`, and page
+/// pages are `PAGE_SIZE` blocks framed as `[u32 len][u32 crc][page data]`, and page
 /// data starts with the v2 header `[format version][u32 slot-dir len]`.
 fn count_heap_versions(dir: &Path) -> usize {
     let bytes = std::fs::read(dir.join("TEST.heap")).unwrap();
-    let len = u64::from_le_bytes(bytes[0..8].try_into().unwrap()) as usize;
+    let len = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
     let data = &bytes[8..8 + len];
     assert_eq!(data[0], PAGE_FORMAT_VERSION);
     let slot_dir_len = u32::from_le_bytes(data[1..5].try_into().unwrap()) as usize;
@@ -97,6 +97,17 @@ fn test_abort_record_is_durable_across_crash() {
     engine.commit_transaction(snapshot).unwrap();
 }
 
+/// Flushes every open heap, so heap pages buffered in their page journals
+/// (ADR 0008) reach the files `count_heap_versions` reads.
+fn flush_heaps(engine: &PersistentEngine) {
+    engine
+        .storage_manager
+        .write()
+        .unwrap()
+        .flush_heap_files()
+        .unwrap();
+}
+
 #[test]
 fn test_gc_reclaims_aborted_insert_after_checkpoint() {
     // End-to-end: an aborted insert is physically on the heap page, and a
@@ -111,7 +122,8 @@ fn test_gc_reclaims_aborted_insert_after_checkpoint() {
         .unwrap();
     engine.rollback_transaction(snapshot).unwrap();
 
-    // The aborted version is physically present (writes are write-through).
+    // The aborted version is physically present once the heap is flushed.
+    flush_heaps(&engine);
     assert_eq!(count_heap_versions(temp_dir.path()), 1);
 
     engine.checkpoint().unwrap();
@@ -155,6 +167,7 @@ fn test_gc_keeps_live_snapshots_version_while_reclaiming_aborted() {
         .unwrap();
     engine.rollback_transaction(t3).unwrap();
 
+    flush_heaps(&engine);
     assert_eq!(count_heap_versions(temp_dir.path()), 2);
 
     // Checkpoint with T2 still live. GC must reclaim exactly one version.

@@ -27,6 +27,60 @@ pub(crate) fn deserialize_versioned_page_for_test(
         postcard::from_bytes(page_data)
     }
 }
+/// Recomputes the checksum of a raw page image read from a heap file, so a
+/// test can plant corrupt contents that only the heap's own validation can
+/// catch (the checksum would reject them first otherwise).
+pub(crate) fn reseal_page(raw: &mut [u8]) {
+    let image = frame_page_image(&raw[payload_range(raw)]).unwrap();
+    raw.copy_from_slice(&image);
+}
+
+/// Asserts `result` is the heap's error for a slot that points outside its
+/// page.
+pub(crate) fn assert_corrupt_slot<T: core::fmt::Debug>(result: Result<T, HeapError>) {
+    match result {
+        Err(
+            HeapError::Serialization(msg) | HeapError::Slotted(SlottedError::Serialization(msg)),
+        ) if msg.contains("Tuple end offset overflow") || msg.contains("Corrupted slot") => {}
+        other => panic!("Expected a corrupt-slot error, got: {other:?}"),
+    }
+}
+
+/// The page payload's byte range inside a raw page image.
+fn payload_range(raw: &[u8]) -> core::ops::Range<usize> {
+    let len = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
+    8..8 + len
+}
+
+/// Decodes the slot directory of a legacy (v1) raw page image.
+pub(crate) fn read_legacy_dir(raw: &[u8]) -> SlottedPage {
+    postcard::from_bytes(&raw[payload_range(raw)]).unwrap()
+}
+
+/// Writes `dir` as the slot directory of a legacy (v1) raw page image and
+/// reseals the page.
+pub(crate) fn plant_legacy_dir(raw: &mut [u8], dir: &SlottedPage) {
+    let bytes = postcard::to_allocvec(dir).unwrap();
+    let start = payload_range(raw).start;
+    raw[start..start + bytes.len()].copy_from_slice(&bytes);
+    reseal_page(raw);
+}
+
+/// Decodes the slot directory of a versioned (v2) raw page image.
+pub(crate) fn read_versioned_dir(raw: &[u8]) -> VersionedSlottedPage {
+    deserialize_versioned_page_for_test(&raw[payload_range(raw)]).unwrap()
+}
+
+/// Writes `dir` as the slot directory of a versioned (v2) raw page image
+/// (length prefix included) and reseals the page.
+pub(crate) fn plant_versioned_dir(raw: &mut [u8], dir: &VersionedSlottedPage) {
+    let bytes = postcard::to_allocvec(dir).unwrap();
+    let start = payload_range(raw).start;
+    raw[start + 1..start + 5].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+    raw[start + 5..start + 5 + bytes.len()].copy_from_slice(&bytes);
+    reseal_page(raw);
+}
+
 pub(crate) fn test_lsn(value: u64) -> crate::wal::Lsn {
     crate::wal::Lsn::new(value)
 }

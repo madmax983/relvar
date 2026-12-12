@@ -35,6 +35,7 @@ use relvar_core::values::{Relation, ScalarValue, Tuple};
 // core; the heap file only adds tuple serde and page-management policy.
 // (Private `use` items are visible to the child test modules via `::*`.)
 use relvar_storage_core::device::BlockDevice;
+use relvar_storage_core::page::frame_page_image;
 use relvar_storage_core::slotted::{
     MAX_XMAX_SLOT_GROWTH, SlotEntry, SlottedError, SlottedPage, TupleId, USABLE_PAGE_SIZE_V1,
     USABLE_PAGE_SIZE_V2, VERSIONED_PAGE_MAGIC, VersionedSlotEntry, decode_slotted_page,
@@ -376,9 +377,9 @@ impl<D: BlockDevice> HeapFile<D> {
     /// Reads a page through the device and parses its on-disk image.
     ///
     /// Never-written pages read back as zeroed buffers (the [`BlockDevice`]
-    /// contract) and parse to empty pages, preserving the old
-    /// `PageFile::read_page` semantics the scan loop relies on: an empty
-    /// page terminates the scan.
+    /// contract) and parse to empty pages, which scans skip. A page whose
+    /// checksum fails (a torn write that the engine's page journal could not
+    /// repair, or a corrupt medium) is an error, never wrong data.
     ///
     /// [`BlockDevice`]: relvar_storage_core::device::BlockDevice
     fn load_page(&mut self, page_id: PageId) -> Result<Page, HeapError> {
@@ -392,7 +393,7 @@ impl<D: BlockDevice> HeapFile<D> {
     /// Writes a page through the device.
     ///
     /// Flushes after the write to preserve the old `PageFile::write_page`
-    /// durability contract (every page write was followed by `sync_all`).
+    /// durability contract (every page write was followed by a sync).
     fn store_page(&mut self, page: &Page) -> Result<(), HeapError> {
         let bytes = page.to_bytes()?;
         self.device
@@ -872,13 +873,15 @@ impl<D: BlockDevice> HeapFile<D> {
         let mut results = Vec::new();
         let mut page_id = 0;
 
-        // Scan pages until we hit an empty one
-        loop {
+        // Every page up to the device's end: a crash can lose (or torn-page
+        // repair can zero) a page while a later one survives, so an empty
+        // page does not end the heap.
+        let page_count = self.device.page_count();
+        while page_id < page_count {
             let page = self.load_page(page_id)?;
-
             if page.is_empty() {
-                // Empty page means no more data
-                break;
+                page_id += 1;
+                continue;
             }
 
             if is_versioned_page(page.data()) {
@@ -1302,12 +1305,10 @@ impl<D: BlockDevice> HeapFile<D> {
     }
 
     /// Writes raw page payload bytes through the device with the standard
-    /// page framing, without allocating a [`Page`].
+    /// page framing (length, checksum, data, zero padding; see
+    /// [`frame_page_image`]), without allocating a [`Page`].
     ///
-    /// Mirrors [`Page::to_bytes`](super::page::Page::to_bytes): an 8-byte
-    /// little-endian length prefix, the payload, then zero padding to
-    /// [`PAGE_SIZE`].
-    /// Writes a page image to the device WITHOUT flushing.
+    /// Does NOT flush.
     ///
     /// # Durability contract
     ///
@@ -1319,14 +1320,9 @@ impl<D: BlockDevice> HeapFile<D> {
     /// must call [`sync`](Self::sync) themselves, or use
     /// [`store_page_bytes`](Self::store_page_bytes).
     fn write_page_bytes(&mut self, page_id: PageId, data: &[u8]) -> Result<(), HeapError> {
-        if data.len() > PAGE_SIZE - 8 {
-            return Err(HeapError::Page(PageError::PageTooLarge));
-        }
-        let mut buffer = [0u8; PAGE_SIZE];
-        buffer[..8].copy_from_slice(&(data.len() as u64).to_le_bytes());
-        buffer[8..8 + data.len()].copy_from_slice(data);
+        let image = frame_page_image(data)?;
         self.device
-            .write_page(page_id, &buffer)
+            .write_page(page_id, &image)
             .map_err(device_error)?;
         Ok(())
     }
@@ -1628,10 +1624,15 @@ impl<D: BlockDevice> HeapFile<D> {
         let mut buffer = version_pool.acquire_buffer()?;
         let mut changed = 0;
         let mut page_id = 0;
-        loop {
+        // Every page up to the device's end: a crash can lose (or torn-page
+        // repair can zero) a page while a later one survives, so an empty
+        // page does not end the heap.
+        let page_count = self.device.page_count();
+        while page_id < page_count {
             let page = self.load_page(page_id)?;
             if page.is_empty() {
-                break;
+                page_id += 1;
+                continue;
             }
             if is_versioned_page(page.data()) {
                 let header = decode_versioned_page_into(page.data(), &mut buffer.page.slots)?;
@@ -1763,11 +1764,15 @@ impl<D: BlockDevice> HeapFile<D> {
         // per-page allocation.
         let mut buffer = version_pool.acquire_buffer()?;
 
-        loop {
+        // Every page up to the device's end: a crash can lose (or torn-page
+        // repair can zero) a page while a later one survives, so an empty
+        // page does not end the heap.
+        let page_count = self.device.page_count();
+        while page_id < page_count {
             let page = self.load_page(page_id)?;
-
             if page.is_empty() {
-                break;
+                page_id += 1;
+                continue;
             }
 
             if !is_versioned_page(page.data()) {
@@ -1992,12 +1997,15 @@ impl<D: BlockDevice> HeapFile<D> {
         let mut headings = HeadingCache::default();
         let mut page_id = 0;
 
-        loop {
+        // Every page up to the device's end: a crash can lose (or torn-page
+        // repair can zero) a page while a later one survives, so an empty
+        // page does not end the heap.
+        let page_count = self.device.page_count();
+        while page_id < page_count {
             let page = self.load_page(page_id)?;
-
             if page.is_empty() {
-                // Empty page means no more data
-                break;
+                page_id += 1;
+                continue;
             }
 
             // Decode the slot directory into the pooled working set.

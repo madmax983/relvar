@@ -15,7 +15,7 @@ pub fn test_rel_type() -> RelationType {
 /// file, so tests can observe the physical heap (xmin/xmax marks, reclaimed
 /// slots) without touching private engine state.
 ///
-/// Heap pages are `PAGE_SIZE` blocks framed as `[u64 len][page data]`;
+/// Heap pages are `PAGE_SIZE` blocks framed as `[u32 len][u32 crc][page data]`;
 /// versioned page data starts with the v2 header
 /// `[format version][u32 slot-dir len]`.
 pub fn heap_version_slots(dir: &Path, relation: &str) -> Vec<VersionedSlotEntry> {
@@ -25,7 +25,7 @@ pub fn heap_version_slots(dir: &Path, relation: &str) -> Vec<VersionedSlotEntry>
         if block.len() < 8 {
             break;
         }
-        let len = u64::from_le_bytes(block[0..8].try_into().unwrap()) as usize;
+        let len = u32::from_le_bytes(block[0..4].try_into().unwrap()) as usize;
         if len == 0 {
             break;
         }

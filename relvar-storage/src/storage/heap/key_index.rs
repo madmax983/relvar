@@ -327,10 +327,15 @@ impl<D: BlockDevice> HeapFile<D> {
     ) -> Result<(), HeapError> {
         let mut buffer = version_pool.acquire_buffer()?;
         let mut page_id = 0;
-        loop {
+        // Every page up to the device's end: a crash can lose (or torn-page
+        // repair can zero) a page while a later one survives, so an empty
+        // page does not end the heap.
+        let page_count = self.device.page_count();
+        while page_id < page_count {
             let page = self.load_page(page_id)?;
             if page.is_empty() {
-                break;
+                page_id += 1;
+                continue;
             }
             if is_versioned_page(page.data()) {
                 decode_versioned_page_into(page.data(), &mut buffer.page.slots)?;
