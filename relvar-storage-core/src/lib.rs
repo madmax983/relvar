@@ -17,8 +17,10 @@
 //! │ relvar-storage-core   │ ★ THIS CRATE ★                  │
 //! │ (no_std + alloc)      │ on-disk formats + HAL traits:   │
 //! │                       │                                 │
-//! │  page    │ 4 KiB page layout: 8-byte LE length header,  │
+//! │  page    │ 4 KiB page layout: length + CRC-32 header,   │
 //! │          │ zero-padded to PAGE_SIZE                     │
+//! │ page_    │ torn-write repair for pages rewritten in     │
+//! │ journal  │ place: before-images in a journal device     │
 //! │  slotted │ slotted-page layouts (v1 legacy + v2 MVCC    │
 //! │          │ length-prefixed), exact current framing      │
 //! │  wal     │ LSN / TransactionId types, WalRecord enum    │
@@ -78,3 +80,5 @@ pub mod device;
 pub mod wal_page;
 
 pub mod blob;
+
+pub mod page_journal;

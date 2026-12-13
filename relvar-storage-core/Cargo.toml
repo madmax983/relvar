@@ -18,13 +18,17 @@ hashbrown.workspace = true
 # NOTE: postcard is deliberately NOT taken from the workspace spec — the
 # workspace pins `use-std` on, which breaks `#![no_std]` builds.
 postcard = { version = "1.0", default-features = false, features = ["alloc"] }
+# IEEE CRC-32 with SIMD (PCLMULQDQ / ARM CRC) when the CPU has it, and a
+# portable slicing-by-16 loop otherwise. Every heap page read checksums
+# 4 KiB (ADR 0008). `std` turns on runtime CPU detection.
+crc32fast = { version = "1.5", default-features = false }
 
 [features]
 # Default is `#![no_std]` + `alloc`: bare-metal builds work out of the box
 # (see the `no_std` CI job). Opt into `std` for standard-library conveniences
 # (std-backed dependency features).
 default = []
-std = ["serde/std", "thiserror/std", "postcard/use-std"]
+std = ["serde/std", "thiserror/std", "postcard/use-std", "crc32fast/std"]
 
 [dev-dependencies]
 proptest.workspace = true

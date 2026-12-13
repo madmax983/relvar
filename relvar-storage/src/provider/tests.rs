@@ -31,6 +31,7 @@ fn mem_provider_create_replaces_and_remove_forgets() {
 #[test]
 fn heap_device_names_follow_the_relvar() {
     assert_eq!(heap_device("EMP"), "EMP.heap");
+    assert_eq!(heap_journal_device("EMP.heap"), "EMP.heap.journal");
 }
 
 #[cfg(feature = "std")]
