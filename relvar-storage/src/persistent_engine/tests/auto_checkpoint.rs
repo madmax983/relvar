@@ -10,6 +10,8 @@ use core::num::NonZeroU64;
 use core::sync::atomic::{AtomicBool, Ordering};
 use relvar_core::tuple;
 use relvar_core::values::ScalarValue;
+use relvar_storage_core::device::BlockDevice;
+use relvar_storage_core::page::PAGE_SIZE;
 
 /// A small threshold: a few dozen autocommit inserts pass it.
 const THRESHOLD: u64 = 2048;
@@ -263,4 +265,113 @@ fn a_failed_automatic_checkpoint_keeps_the_commit_and_reports_later() {
     insert(&mut engine, 100);
     assert!(engine.wal_bytes() < THRESHOLD, "{}", engine.wal_bytes());
     assert!(engine.take_auto_checkpoint_error().is_none());
+}
+
+/// A [`MemProvider`] whose WAL device can refuse writes to its header
+/// slots (pages 0 and 1), which fails a checkpoint at its commit point.
+#[derive(Clone)]
+struct HeaderFailingProvider {
+    inner: MemProvider,
+    fail_headers: Arc<AtomicBool>,
+}
+
+struct HeaderFailingDevice {
+    inner: <MemProvider as DeviceProvider>::Device,
+    fail_headers: Option<Arc<AtomicBool>>,
+}
+
+impl BlockDevice for HeaderFailingDevice {
+    type Error = &'static str;
+
+    fn read_page(&mut self, page_id: u64, buf: &mut [u8; PAGE_SIZE]) -> Result<(), Self::Error> {
+        self.inner.read_page(page_id, buf).map_err(|e| match e {})
+    }
+
+    fn write_page(&mut self, page_id: u64, buf: &[u8; PAGE_SIZE]) -> Result<(), Self::Error> {
+        if page_id < 2
+            && self
+                .fail_headers
+                .as_ref()
+                .is_some_and(|fail| fail.load(Ordering::SeqCst))
+        {
+            return Err("refused WAL header write");
+        }
+        self.inner.write_page(page_id, buf).map_err(|e| match e {})
+    }
+
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        self.inner.flush().map_err(|e| match e {})
+    }
+
+    fn page_count(&self) -> u64 {
+        self.inner.page_count()
+    }
+
+    fn truncate(&mut self, page_count: u64) -> Result<(), Self::Error> {
+        self.inner.truncate(page_count).map_err(|e| match e {})
+    }
+}
+
+impl DeviceProvider for HeaderFailingProvider {
+    type Device = HeaderFailingDevice;
+
+    fn open_device(&mut self, name: &str) -> Result<Self::Device, StorageError> {
+        Ok(HeaderFailingDevice {
+            inner: self.inner.open_device(name)?,
+            fail_headers: (name == crate::provider::WAL_DEVICE)
+                .then(|| Arc::clone(&self.fail_headers)),
+        })
+    }
+
+    fn create_device(&mut self, name: &str) -> Result<Self::Device, StorageError> {
+        Ok(HeaderFailingDevice {
+            inner: self.inner.create_device(name)?,
+            fail_headers: None,
+        })
+    }
+
+    fn device_exists(&self, name: &str) -> bool {
+        self.inner.device_exists(name)
+    }
+
+    fn remove_device(&mut self, name: &str) -> Result<(), StorageError> {
+        self.inner.remove_device(name)
+    }
+}
+
+/// An automatic checkpoint that fails at the log switch leaves the engine
+/// refusing everything; `needs_reopen` says so, and a reopen keeps every
+/// commit.
+#[test]
+fn a_checkpoint_failing_at_the_log_switch_needs_a_reopen() {
+    let inner = MemProvider::new();
+    engine_on(inner.clone(), AutoCheckpoint::Disabled);
+    let fail_headers = Arc::new(AtomicBool::new(false));
+    let provider = HeaderFailingProvider {
+        inner: inner.clone(),
+        fail_headers: Arc::clone(&fail_headers),
+    };
+    let mut engine = PersistentEngine::open_on(provider.clone()).unwrap();
+    engine.set_auto_checkpoint(at(THRESHOLD));
+    assert!(!engine.needs_reopen());
+    fail_headers.store(true, Ordering::SeqCst);
+
+    let mut committed = 0;
+    while engine.take_auto_checkpoint_error().is_none() {
+        insert(&mut engine, committed);
+        committed += 1;
+        assert!(committed < 1000, "the automatic checkpoint never ran");
+    }
+
+    assert!(engine.needs_reopen());
+    assert!(
+        engine
+            .insert_tuple("TEST", tuple! { id: 5000i64, name: "x" })
+            .is_err()
+    );
+    drop(engine);
+    fail_headers.store(false, Ordering::SeqCst);
+    let engine = PersistentEngine::open_on(provider).unwrap();
+    assert!(!engine.needs_reopen());
+    assert_eq!(ids(&engine), (0..committed).collect::<Vec<_>>());
 }

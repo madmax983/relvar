@@ -527,13 +527,34 @@ impl<P: DeviceProvider> PersistentEngine<P> {
     /// returns its own outcome. A failed checkpoint leaves a database that
     /// reopens correctly (see [`checkpoint`](Self::checkpoint)) and the
     /// next quiescent transaction end tries again; this reports why the
-    /// log has not shrunk. One failure is fatal until the engine is
-    /// reopened: if the WAL restart fails while switching to the new log
-    /// (its header write or sync), the device may hold either log, and
-    /// every later operation fails with "WAL restart left the log
-    /// indeterminate" until the database is opened again.
+    /// log has not shrunk. If the checkpoint failed while switching to the
+    /// truncated log, the engine instead [`needs_reopen`](Self::needs_reopen).
     pub fn take_auto_checkpoint_error(&mut self) -> Option<StorageError> {
         self.auto_checkpoint_error.take()
+    }
+
+    /// Whether the engine refuses every operation until the database is
+    /// reopened.
+    ///
+    /// A checkpoint that fails while writing or syncing the truncated log's
+    /// header (its commit point, ADR 0003) cannot tell whether the old or
+    /// the new log is durable. From then on every operation fails, and
+    /// reopening the database recovers whichever log is. This tells a
+    /// caller, after a failed checkpoint (manual or automatic), that
+    /// retrying is useless and only a reopen helps.
+    ///
+    /// # Examples
+    /// ```
+    /// use relvar_storage::PersistentEngine;
+    /// use tempfile::tempdir;
+    /// let dir = tempdir().unwrap();
+    /// let mut engine = PersistentEngine::open(dir.path()).unwrap();
+    /// engine.checkpoint().unwrap();
+    /// assert!(!engine.needs_reopen());
+    /// ```
+    #[must_use]
+    pub const fn needs_reopen(&self) -> bool {
+        self.wal.is_indeterminate()
     }
 
     /// Runs the automatic checkpoint when the policy says it is due.

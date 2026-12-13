@@ -8,7 +8,7 @@
 //! It abstracts the physical storage details from the transaction management layer.
 
 use crate::mvcc::{DEFAULT_VERSION_POOL_CAPACITY, TransactionSnapshot, TxnPool, VersionPool};
-use crate::provider::{CATALOG_DEVICE, DefaultProvider, DeviceProvider};
+use crate::provider::{CATALOG_DEVICE, DefaultProvider, DeviceProvider, heap_journal_device};
 use crate::storage::{Catalog, CatalogError, HeapError, HeapFile};
 use crate::wal::TransactionId;
 use alloc::collections::BTreeMap;
@@ -19,7 +19,13 @@ use relvar_core::constraints::ConstraintCatalog;
 use relvar_core::storage_engine::{RelationMetadata, StorageError};
 use relvar_core::types::RelationType;
 use relvar_core::values::{Relation, Tuple};
+use relvar_storage_core::page_journal::JournaledDevice;
 use relvar_storage_core::slotted::TupleId;
+
+/// The device a heap lives on: the provider's device for its pages, with a
+/// page journal that repairs torn pages (ADR 0008).
+pub(crate) type HeapDevice<P> =
+    JournaledDevice<<P as DeviceProvider>::Device, <P as DeviceProvider>::Device>;
 
 /// A tuple version visible to some snapshot, with its internal address.
 ///
@@ -46,7 +52,7 @@ pub struct StorageManager<P: DeviceProvider = DefaultProvider> {
     /// System catalog containing relation metadata.
     catalog: Catalog,
     /// Open heap files, keyed by relation name.
-    heap_files: BTreeMap<String, HeapFile<P::Device>>,
+    heap_files: BTreeMap<String, HeapFile<HeapDevice<P>>>,
     /// Caller-owned, fixed-capacity MVCC version pool.
     ///
     /// All versioned heap operations (`insert`/`scan`/`gc`) claim version
@@ -178,8 +184,12 @@ impl<P: DeviceProvider> StorageManager<P> {
         // The heap's device name, relative to the database.
         let heap_file_name = crate::provider::heap_device(name);
 
-        // Create the heap file
+        // Create the heap file, with an empty page journal
         let device = self.provider.create_device(&heap_file_name)?;
+        let journal = self
+            .provider
+            .create_device(&heap_journal_device(&heap_file_name))?;
+        let device = Self::journaled(device, journal, &heap_file_name)?;
         let heap_file = HeapFile::create_on_device(device, relation_type.clone());
 
         // Add to catalog
@@ -241,8 +251,11 @@ impl<P: DeviceProvider> StorageManager<P> {
         // Remove heap file from cache
         self.heap_files.remove(name);
 
-        // Delete heap file
+        // Delete the heap file, then its page journal (a journal left
+        // behind is reset by the next create of the same relvar)
         self.provider.remove_device(&metadata.heap_file)?;
+        self.provider
+            .remove_device(&heap_journal_device(&metadata.heap_file))?;
 
         Ok(())
     }
@@ -270,6 +283,19 @@ impl<P: DeviceProvider> StorageManager<P> {
         self.catalog.list_relations()
     }
 
+    /// Opens a heap device with its page journal, repairing torn pages.
+    fn journaled(
+        device: P::Device,
+        journal: P::Device,
+        heap_file: &str,
+    ) -> Result<HeapDevice<P>, StorageError> {
+        JournaledDevice::open(device, journal).map_err(|e| {
+            StorageError::Other(format!(
+                "Heap {heap_file}: page journal recovery failed: {e}"
+            ))
+        })
+    }
+
     /// Get or open a heap file for a relation.
     ///
     /// Takes the catalog and heap-file cache as separate parameters (rather
@@ -278,9 +304,9 @@ impl<P: DeviceProvider> StorageManager<P> {
     fn get_or_open_heap_file<'a>(
         provider: &mut P,
         catalog: &Catalog,
-        heap_files: &'a mut BTreeMap<String, HeapFile<P::Device>>,
+        heap_files: &'a mut BTreeMap<String, HeapFile<HeapDevice<P>>>,
         name: &str,
-    ) -> Result<&'a mut HeapFile<P::Device>, StorageError> {
+    ) -> Result<&'a mut HeapFile<HeapDevice<P>>, StorageError> {
         use alloc::collections::btree_map::Entry;
         // Fast path without allocating the key: every insert probes the
         // implicit key and then writes, so this runs twice per tuple.
@@ -296,7 +322,11 @@ impl<P: DeviceProvider> StorageManager<P> {
                     .get_relation(name)
                     .map_err(Self::convert_catalog_error)?;
 
+                // Opening the journaled device repairs any page a crash
+                // tore, before anything reads the heap.
                 let device = provider.open_device(&metadata.heap_file)?;
+                let journal = provider.open_device(&heap_journal_device(&metadata.heap_file))?;
+                let device = Self::journaled(device, journal, &metadata.heap_file)?;
                 let heap_file = HeapFile::open_on_device(device, metadata.relation_type.clone());
 
                 Ok(entry.insert(heap_file))
@@ -431,7 +461,7 @@ impl<P: DeviceProvider> StorageManager<P> {
     pub(crate) fn heap_file_for_test(
         &mut self,
         name: &str,
-    ) -> Result<&mut HeapFile<P::Device>, StorageError> {
+    ) -> Result<&mut HeapFile<HeapDevice<P>>, StorageError> {
         Self::get_or_open_heap_file(
             &mut self.provider,
             &self.catalog,

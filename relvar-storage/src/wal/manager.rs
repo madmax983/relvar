@@ -435,6 +435,13 @@ impl<D: BlockDevice> WalManager<D> {
         Ok(())
     }
 
+    /// Whether a failed [`restart`](Self::restart) left the manager unable
+    /// to tell which log is durable. It then refuses every operation with
+    /// [`WalError::Indeterminate`] until the device is reopened.
+    pub const fn is_indeterminate(&self) -> bool {
+        self.indeterminate
+    }
+
     /// Truncates the log: replaces it with a new log whose only record is
     /// `base`, and returns `base`'s LSN.
     ///

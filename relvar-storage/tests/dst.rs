@@ -33,10 +33,8 @@
 //! operation is followed by a crash: like a database that panics on an
 //! I/O error, the harness does not trust in-memory state the disk has
 //! diverged from. Faults that do not fail an operation (a failed automatic
-//! checkpoint) are carried on from, and must do no harm. The one error
-//! such a fault may cause later is the WAL refusing work after a restart
-//! that failed at its commit point (the log is then indeterminate until
-//! the engine is reopened); that is treated like the fault itself.
+//! checkpoint) are carried on from, and must do no harm, unless the engine
+//! says it needs a reopen.
 //!
 //! Knobs (all optional):
 //!
@@ -45,9 +43,6 @@
 //! - `RELVAR_DST_FIRST_SEED`: the first seed (default 0);
 //! - `RELVAR_DST_SEED`: run this one seed only, to replay a failure;
 //! - `RELVAR_DST_STEPS`: workload steps per seed (default 250);
-//! - `RELVAR_DST_TEAR_HEAPS`: let crashes tear heap pages too, not just
-//!   WAL and catalog pages (fails today: issue #1266).
-//!
 //! - `RELVAR_DST_REPORT`: on failure, also write a Markdown report of the
 //!   failing seeds (message and replay command for each) to this path. The
 //!   nightly workflow files it as a GitHub issue.
@@ -87,8 +82,6 @@ const ID_RANGE: i64 = 40;
 const FIXED: [&str; 2] = ["R", "S"];
 /// The relvar the workload creates and drops.
 const DYNAMIC: &str = "T";
-/// The error of a WAL whose restart failed at its commit point.
-const INDETERMINATE: &str = "WAL restart left the log indeterminate";
 /// Reopen attempts under injected faults before recovery runs fault-free.
 const RECOVERY_ATTEMPTS: usize = 8;
 
@@ -126,17 +119,22 @@ enum Profile {
     IoErrors,
     /// Plus Linux `fsync` semantics: a failed flush drops dirty data.
     FsyncDrops,
-    /// Power failures that tear WAL and catalog pages.
-    TornLog,
+    /// Power failures that tear pages on every device: WAL, catalog,
+    /// heaps and their page journals (ADR 0008, issue #1266).
+    TornPages,
+    /// Torn pages, and a failed flush drops dirty data as Linux `fsync`
+    /// does.
+    TornPagesFsyncDrops,
 }
 
 impl Profile {
     fn of(seed: u64) -> Self {
-        match seed % 4 {
+        match seed % 5 {
             0 => Self::Crashes,
             1 => Self::IoErrors,
             2 => Self::FsyncDrops,
-            _ => Self::TornLog,
+            3 => Self::TornPages,
+            _ => Self::TornPagesFsyncDrops,
         }
     }
 
@@ -153,16 +151,18 @@ impl Profile {
                     config.flush_failure = FlushFailure::DropDirty;
                 }
             }
-            Self::TornLog => {
+            Self::TornPages | Self::TornPagesFsyncDrops => {
                 config.torn_write_bp = 5_000;
-                // Heap pages have no checksum or torn-page protection, so
-                // the sweep assumes 4 KiB atomic heap writes. Set
-                // RELVAR_DST_TEAR_HEAPS=1 to tear them too (issue #1266).
-                config.tear_scope = if std::env::var_os("RELVAR_DST_TEAR_HEAPS").is_some() {
-                    TearScope::Every
-                } else {
-                    TearScope::LogAndCatalog
-                };
+                config.tear_scope = TearScope::Every;
+                // A failed flush, then the crash that follows any fault, is
+                // a power failure in the middle of an fsync: what tears a
+                // page the engine rewrites in place. Heap writes reach the
+                // device only during a flush (their page journal batches
+                // them), so without this no heap page is ever in flight.
+                config.flush_error_bp = 300;
+                if matches!(self, Self::TornPagesFsyncDrops) {
+                    config.flush_failure = FlushFailure::DropDirty;
+                }
             }
         }
         config
@@ -195,11 +195,6 @@ struct Sim {
     uncertain: Option<Uncertain>,
     /// Whether `DYNAMIC`'s existence is unknown (its DDL hit a fault).
     dynamic_uncertain: bool,
-    /// Whether an automatic checkpoint failed since the last recovery: a
-    /// WAL restart that fails at its commit point leaves the log
-    /// indeterminate, and the engine refuses every operation until it is
-    /// reopened (`WalManager::restart`).
-    carried_fault: bool,
     log: Vec<String>,
     steps: Stats,
 }
@@ -243,7 +238,6 @@ impl Sim {
             slots: [None, None, None],
             uncertain: None,
             dynamic_uncertain: false,
-            carried_fault: false,
             log: Vec::new(),
             steps: Stats::default(),
         };
@@ -300,10 +294,7 @@ impl Sim {
         let result = f(self.engine());
         match result {
             Ok(value) => Outcome::Ok(value),
-            Err(error)
-                if self.world.injected() > before
-                    || (self.carried_fault && error.to_string().contains(INDETERMINATE)) =>
-            {
+            Err(error) if self.world.injected() > before => {
                 self.note(format!("  {what}: faulted ({error})"));
                 self.steps.faulted_ops += 1;
                 Outcome::Faulted
@@ -616,13 +607,19 @@ impl Sim {
     }
 
     /// A failed automatic checkpoint does not fail the transaction end it
-    /// follows: carry on, and let later checks find any harm.
+    /// follows: carry on, and let later checks find any harm. If it failed
+    /// at the log switch, the engine refuses everything until a reopen
+    /// (ADR 0003) and says so: crash, as after any fault that fails an
+    /// operation.
     fn check_auto_checkpoint(&mut self) {
         if let Some(engine) = self.engine.as_mut()
             && let Some(error) = engine.take_auto_checkpoint_error()
         {
+            let needs_reopen = engine.needs_reopen();
             self.note(format!("  automatic checkpoint failed: {error}"));
-            self.carried_fault = true;
+            if needs_reopen {
+                self.crash_and_recover("automatic checkpoint left the log indeterminate");
+            }
         }
     }
 
@@ -631,7 +628,6 @@ impl Sim {
     fn restart(&mut self) {
         self.note("  restart".to_string());
         self.engine = None;
-        self.carried_fault = false;
         self.end_live();
         self.reopen();
         self.verify_recovered();
@@ -645,7 +641,6 @@ impl Sim {
 
     fn crash_and_recover(&mut self, why: &str) {
         self.steps.crashes += 1;
-        self.carried_fault = false;
         self.engine = None;
         let outcome = self.world.crash();
         self.note(format!("  crash ({why}): {outcome:?}"));
@@ -673,10 +668,7 @@ impl Sim {
                     self.world.set_faults_enabled(true);
                     return;
                 }
-                Err(error)
-                    if self.world.injected() > before
-                        || (self.carried_fault && error.to_string().contains(INDETERMINATE)) =>
-                {
+                Err(error) if self.world.injected() > before => {
                     let outcome = self.world.crash();
                     self.note(format!(
                         "  recovery faulted ({error}); crash again: {outcome:?}"
@@ -790,17 +782,12 @@ fn failure_report(seeds: &[u64], steps: usize, failures: &[(u64, String)]) -> St
         failures.len(),
         seeds.len()
     );
-    let tear = if std::env::var_os("RELVAR_DST_TEAR_HEAPS").is_some() {
-        "RELVAR_DST_TEAR_HEAPS=1 "
-    } else {
-        ""
-    };
     for (seed, message) in failures.iter().take(10) {
         let lines: Vec<&str> = message.lines().collect();
         let shown = lines.len().min(REPORT_LINES);
         report.push_str(&format!(
             "## Seed {seed}\n\n```text\n{}{}\n```\n\nReplay:\n\n```bash\n\
-             {tear}RELVAR_DST_SEED={seed} RELVAR_DST_STEPS={steps} \
+             RELVAR_DST_SEED={seed} RELVAR_DST_STEPS={steps} \
              cargo test --release -p relvar-storage --features sim --test dst\n```\n\n",
             lines[..shown].join("\n"),
             if lines.len() > shown { "\n…" } else { "" },

@@ -1,8 +1,8 @@
 //! Where the engine's block devices come from.
 //!
 //! A database is a set of named block devices: the write-ahead log
-//! (`wal.log`), the catalog (`catalog.db`) and one heap per relvar
-//! (`<name>.heap`). A [`DeviceProvider`] opens, creates and removes them by
+//! (`wal.log`), the catalog (`catalog.db`) and, per relvar, a heap
+//! (`<name>.heap`) and its page journal (`<name>.heap.journal`, ADR 0008). A [`DeviceProvider`] opens, creates and removes them by
 //! name, so the engine runs on anything that can store pages:
 //!
 //! - [`DirectoryProvider`] (std): one file per device in a directory, which
@@ -31,6 +31,13 @@ pub const CATALOG_DEVICE: &str = "catalog.db";
 #[must_use]
 pub fn heap_device(relvar: &str) -> String {
     alloc::format!("{relvar}.heap")
+}
+
+/// Device name of the page journal of the heap device `heap` (ADR 0008):
+/// before-images that repair the heap's pages if a crash tears them.
+#[must_use]
+pub fn heap_journal_device(heap: &str) -> String {
+    alloc::format!("{heap}.journal")
 }
 
 /// Opens, creates and removes a database's block devices by name.

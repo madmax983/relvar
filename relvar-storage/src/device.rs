@@ -117,8 +117,11 @@ impl BlockDevice for FileBlockDevice {
     }
 
     fn flush(&mut self) -> Result<(), Self::Error> {
-        // OS durability lives here: fsync makes all preceding writes durable.
-        self.file.sync_all()
+        // OS durability lives here: fdatasync makes all preceding writes
+        // durable, with the metadata needed to read them back (the file's
+        // length). Timestamps are not needed, and skipping them keeps the
+        // extra journal flush of a commit (ADR 0008) cheaper.
+        self.file.sync_data()
     }
 
     fn page_count(&self) -> PageId {

@@ -68,7 +68,9 @@ checks the runtime disk against the same definitions.
 ### The harness: `relvar-storage/tests/dst.rs`
 
 Each seed picks a fault profile (crashes only; I/O errors; I/O errors with
-`DropDirty`; torn WAL and catalog pages) and an automatic checkpoint
+`DropDirty`; torn pages on every device, with failed flushes, with and
+without `DropDirty`; until ADR 0008 only WAL and catalog pages tore) and
+an automatic checkpoint
 policy (off, the default, or a random threshold from 1 byte to 64 KiB).
 Then it runs 250 random steps on the real engine: up to three interleaved
 transactions, autocommit writes, creating and dropping a relvar, manual
@@ -85,7 +87,10 @@ of the committed database checks every read and every recovery.
   the machine crashes again, so recovery is tested when interrupted
   partway.
 - A fault that does not fail an operation, such as a failed automatic
-  checkpoint, is carried on from, and later checks must find no harm.
+  checkpoint, is carried on from, and later checks must find no harm. The
+  exception is an automatic checkpoint that leaves the engine needing a
+  reopen (`PersistentEngine::needs_reopen`, ADR 0008): that is followed by
+  a crash.
 - Transactions write disjoint keys, so the model stays exact without a
   write conflict. Isolation and conflicts are left to the exhaustive model
   check (`ttm_model_check.rs`), and DST supplies the scale and the faults.
@@ -110,9 +115,10 @@ again.
 - **Torn heap pages corrupt committed data silently (issue #1266).** Heap
   pages have no checksum and no full-page image, so a torn heap write
   after a crash makes committed tuples vanish or change, with no error.
-  `RELVAR_DST_TEAR_HEAPS=1` reproduces it, failing about 10 of the first
-  200 seeds. Until #1266 is fixed, the sweep assumes 4 KiB atomic heap
-  writes (`TearScope::LogAndCatalog`).
+  Tearing heap pages failed about 10 of the first 200 seeds, so the sweep
+  first assumed 4 KiB atomic heap writes. Fixed by
+  [ADR 0008](0008-torn-heap-page-repair.md) (checksummed heap pages and a
+  before-image page journal); the sweep now tears heap pages too.
 - **A missing heap sync at commit loses committed data.** DST finds this at
   once, where the unit tests and model checks do not.
 - With heap pages atomic, 5000 seeds pass. They cover over 170 thousand
@@ -150,12 +156,7 @@ persists stays one issue. If the run fails before DST reports anything
 (a build error, say), the issue says so and links the run.
 `RELVAR_DST_REPORT` sets where the harness writes the report.
 
-The first rotating range turned up five seeds that ended with "WAL
-restart left the log indeterminate". An automatic checkpoint had failed at
-the WAL restart's commit point (the header write or its sync). By design
-(`WalManager::restart`), the engine then refuses every operation until it
-is reopened, because the device may hold either log. That is fail-stop,
-not data loss: each seed recovered correctly once reopened. The harness
-now treats that error, after a failed automatic checkpoint, as the fault
-it comes from. The engine's docs no longer claim that the next transaction
-end simply retries in that case.
+A failed automatic checkpoint that leaves the WAL indeterminate (the
+restart failed at its commit point) makes the engine report
+`needs_reopen()`; the harness then crashes and recovers, as after any fault
+that fails an operation (#1269).
