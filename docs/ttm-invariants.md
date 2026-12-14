@@ -24,7 +24,9 @@ Where each kind of evidence lives:
   simulated disks that lose and tear unflushed writes and fail I/O, and a
   reference model checks every read and every recovery. The disk model is
   proved in `verify/verus/sim_disk.rs`. The test suite runs 48 seeds;
-  `verify.yml`'s DST job (`cargo xtask dst`) runs 5000.
+  `verify.yml`'s DST job (`cargo xtask dst`) runs 5000, and the nightly
+  workflow sweeps a new 20000-seed range every night, filing an issue on
+  failure.
 - **Gate:** `relvar/tests/ttm_proscription_6.rs`, a scan of the public API.
 - **Regression:** a focused test for a specific violation that has been
   fixed.

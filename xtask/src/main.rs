@@ -64,6 +64,11 @@ enum Task {
         /// The first seed.
         #[arg(long, default_value_t = 0)]
         first_seed: u64,
+        /// Tonight's rotating range instead (workflow "Nightly DST"):
+        /// 20000 seeds that start where yesterday's ended, with a failure
+        /// report in dst-report.md. Ignores --seeds and --first-seed.
+        #[arg(long)]
+        nightly: bool,
     },
     /// API docs into target/doc with an index page (workflow "Documentation").
     Docs,
@@ -86,7 +91,18 @@ fn run(task: Task, root: &Path, dry_run: bool) -> Result<()> {
         Task::Coverage => tasks::coverage(),
         Task::Bench => tasks::bench(),
         Task::ModelCheck => tasks::model_check(),
-        Task::Dst { seeds, first_seed } => tasks::dst(seeds, first_seed),
+        Task::Dst { nightly: true, .. } => {
+            let day = utc_day()?;
+            println!(
+                "nightly DST, UTC day {day}: seeds {} to {}",
+                tasks::nightly_first_seed(day),
+                tasks::nightly_first_seed(day) + tasks::NIGHTLY_DST_SEEDS - 1
+            );
+            tasks::dst_nightly(day)
+        }
+        Task::Dst {
+            seeds, first_seed, ..
+        } => tasks::dst(seeds, first_seed),
         Task::Verus => return verus::run(root, &target_dir(root)?, dry_run),
         Task::Docs => {
             run_all(&tasks::docs(), root, dry_run)?;
@@ -99,6 +115,14 @@ fn run(task: Task, root: &Path, dry_run: bool) -> Result<()> {
         }
     };
     run_all(&steps, root, dry_run)
+}
+
+/// Days since the Unix epoch, UTC: which nightly seed range runs today.
+fn utc_day() -> Result<u64> {
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .context("the clock is before 1970")?;
+    Ok(since.as_secs() / 86_400)
 }
 
 /// Cargo's target directory: `CARGO_TARGET_DIR` (relative to the workspace
@@ -146,7 +170,8 @@ mod tests {
             cli.task,
             Task::Dst {
                 seeds: 9,
-                first_seed: 3
+                first_seed: 3,
+                nightly: false,
             }
         );
     }
@@ -168,11 +193,24 @@ mod tests {
             Task::Dst {
                 seeds: 1,
                 first_seed: 0,
+                nightly: false,
+            },
+            Task::Dst {
+                seeds: 1,
+                first_seed: 0,
+                nightly: true,
             },
             Task::Docs,
         ] {
             run(task, &root, true).expect("dry run");
         }
+    }
+
+    #[test]
+    fn nightly_flag_parses_and_today_is_after_2025() {
+        let cli = Cli::try_parse_from(["cargo xtask", "dst", "--nightly"]).expect("nightly");
+        assert!(matches!(cli.task, Task::Dst { nightly: true, .. }));
+        assert!(utc_day().expect("clock") > 20_088);
     }
 
     #[test]

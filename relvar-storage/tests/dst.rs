@@ -42,7 +42,10 @@
 //!   dst` runs thousands);
 //! - `RELVAR_DST_FIRST_SEED`: the first seed (default 0);
 //! - `RELVAR_DST_SEED`: run this one seed only, to replay a failure;
-//! - `RELVAR_DST_STEPS`: workload steps per seed (default 250).
+//! - `RELVAR_DST_STEPS`: workload steps per seed (default 250);
+//! - `RELVAR_DST_REPORT`: on failure, also write a Markdown report of the
+//!   failing seeds (message and replay command for each) to this path. The
+//!   nightly workflow files it as a GitHub issue.
 //!
 //! A failure names its seed and the line that replays it.
 
@@ -756,6 +759,68 @@ fn steps() -> usize {
     env_u64("RELVAR_DST_STEPS").map_or(250, |n| n as usize)
 }
 
+/// The text of a caught panic.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
+        .unwrap_or_else(|| "(non-string panic)".to_string())
+}
+
+/// Failures longer than this many lines are cut in the report.
+const REPORT_LINES: usize = 40;
+
+/// A Markdown report of a sweep's failures: which seeds failed, why, and
+/// how to replay each one.
+fn failure_report(seeds: &[u64], steps: usize, failures: &[(u64, String)]) -> String {
+    let first = seeds.first().copied().unwrap_or(0);
+    let last = seeds.last().copied().unwrap_or(0);
+    let mut report = format!(
+        "Deterministic simulation testing (ADR 0007) failed for {} of {} seeds \
+         (seeds {first}..={last}, {steps} steps each).\n\n",
+        failures.len(),
+        seeds.len()
+    );
+    for (seed, message) in failures.iter().take(10) {
+        let lines: Vec<&str> = message.lines().collect();
+        let shown = lines.len().min(REPORT_LINES);
+        report.push_str(&format!(
+            "## Seed {seed}\n\n```text\n{}{}\n```\n\nReplay:\n\n```bash\n\
+             RELVAR_DST_SEED={seed} RELVAR_DST_STEPS={steps} \
+             cargo test --release -p relvar-storage --features sim --test dst\n```\n\n",
+            lines[..shown].join("\n"),
+            if lines.len() > shown { "\n…" } else { "" },
+        ));
+    }
+    if failures.len() > 10 {
+        let rest: Vec<String> = failures[10..].iter().map(|(s, _)| s.to_string()).collect();
+        report.push_str(&format!("Also failed: seeds {}.\n", rest.join(", ")));
+    }
+    report
+}
+
+#[test]
+fn failure_report_names_each_seed_and_its_replay() {
+    let long = (0..50)
+        .map(|i| format!("line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut failures = vec![(7, "boom".to_string()), (9, long)];
+    failures.extend((100..110).map(|s| (s, "x".to_string())));
+    let report = failure_report(&[5, 6, 7, 8, 9], 250, &failures);
+    assert!(report.contains("failed for 12 of 5 seeds (seeds 5..=9, 250 steps each)"));
+    assert!(report.contains("## Seed 7"));
+    assert!(report.contains("RELVAR_DST_SEED=9 RELVAR_DST_STEPS=250 cargo test"));
+    assert!(report.contains("line 39\n…"));
+    assert!(!report.contains("line 40"));
+    assert!(report.contains("Also failed: seeds 108, 109."));
+    let message = panic_message(&String::from("owned"));
+    assert_eq!(message, "owned");
+    assert_eq!(panic_message(&"static"), "static");
+    assert_eq!(panic_message(&3_u8), "(non-string panic)");
+}
+
 /// The main sweep: many seeds, every profile.
 #[test]
 fn dst_engine_survives_crashes_and_io_faults() {
@@ -784,7 +849,7 @@ fn dst_engine_survives_crashes_and_io_faults() {
                 io.crash.lost += sim.crash.lost;
                 io.crash.torn += sim.crash.torn;
             }
-            Err(_) => failures.push(seed),
+            Err(payload) => failures.push((seed, panic_message(payload.as_ref()))),
         }
     }
     println!(
@@ -795,9 +860,26 @@ fn dst_engine_survives_crashes_and_io_faults() {
         io.crash.lost,
         io.crash.torn
     );
+    let failed: Vec<u64> = failures.iter().map(|(seed, _)| *seed).collect();
+    if !failures.is_empty()
+        && let Some(path) = std::env::var_os("RELVAR_DST_REPORT")
+    {
+        // Tests run in the package directory; a relative path is taken
+        // from the workspace root, where the xtask and the workflow look.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join(path);
+        let report = failure_report(&seeds, steps, &failures);
+        if let Err(error) = std::fs::write(&path, report) {
+            eprintln!(
+                "could not write the DST report to {}: {error}",
+                path.display()
+            );
+        }
+    }
     assert!(
         failures.is_empty(),
-        "DST failed for seeds {failures:?}; replay one with RELVAR_DST_SEED=<seed>"
+        "DST failed for seeds {failed:?}; replay one with RELVAR_DST_SEED=<seed>"
     );
     if seeds.len() >= 8 {
         // The sweep must reach what it is for.

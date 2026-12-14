@@ -243,6 +243,30 @@ pub fn dst(seeds: u64, first_seed: u64) -> Vec<Step> {
     ]
 }
 
+/// Seeds one nightly DST run covers.
+pub const NIGHTLY_DST_SEEDS: u64 = 20_000;
+
+/// Where `cargo xtask dst --nightly` writes its failure report (relative
+/// to the workspace root). The nightly workflow files it as an issue.
+pub const DST_REPORT: &str = "dst-report.md";
+
+/// The first seed of the nightly run on UTC day `day` (days since the Unix
+/// epoch): each night sweeps the next [`NIGHTLY_DST_SEEDS`] seeds, so no
+/// seed runs twice and every range is reproducible from the date.
+pub const fn nightly_first_seed(day: u64) -> u64 {
+    day.saturating_mul(NIGHTLY_DST_SEEDS)
+}
+
+/// The nightly DST run for UTC day `day`: [`NIGHTLY_DST_SEEDS`] seeds
+/// starting at [`nightly_first_seed`], with a failure report in
+/// [`DST_REPORT`].
+pub fn dst_nightly(day: u64) -> Vec<Step> {
+    dst(NIGHTLY_DST_SEEDS, nightly_first_seed(day))
+        .into_iter()
+        .map(|step| step.env("RELVAR_DST_REPORT", DST_REPORT))
+        .collect()
+}
+
 /// API docs for the database crates (not the xtask).
 pub fn docs() -> Vec<Step> {
     vec![Step::cargo(&[
@@ -385,6 +409,23 @@ mod tests {
             lines(&dst(10, 7)),
             [
                 "RELVAR_DST_SEEDS=10 RELVAR_DST_FIRST_SEED=7 cargo test --release -p relvar-storage --features sim --test dst -- --nocapture"
+            ]
+        );
+    }
+
+    #[test]
+    fn nightly_dst_rotates_through_disjoint_seed_ranges() {
+        assert_eq!(nightly_first_seed(0), 0);
+        assert_eq!(nightly_first_seed(1), NIGHTLY_DST_SEEDS);
+        assert_eq!(
+            nightly_first_seed(20_800) + NIGHTLY_DST_SEEDS,
+            nightly_first_seed(20_801)
+        );
+        assert_eq!(nightly_first_seed(u64::MAX), u64::MAX);
+        assert_eq!(
+            lines(&dst_nightly(2)),
+            [
+                "RELVAR_DST_SEEDS=20000 RELVAR_DST_FIRST_SEED=40000 RELVAR_DST_REPORT=dst-report.md cargo test --release -p relvar-storage --features sim --test dst -- --nocapture"
             ]
         );
     }
