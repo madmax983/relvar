@@ -280,7 +280,7 @@ impl<'de> Visitor<'de> for TupleVisitor {
             }
         }
 
-        Tuple::new(heading, values).map_err(|e| serde::de::Error::custom(e.to_string()))
+        Tuple::from_map(heading, values).map_err(|e| serde::de::Error::custom(e.to_string()))
     }
 }
 
@@ -613,7 +613,7 @@ fn build_tuple_from_csv_row(
         }
     }
 
-    Tuple::new(heading.clone(), values).map_err(|e| ImporterError::RelvarError(e.to_string()))
+    Tuple::from_map(heading.clone(), values).map_err(|e| ImporterError::RelvarError(e.to_string()))
 }
 
 /// Simple CSV line parser handling quotes.

@@ -986,7 +986,7 @@ impl<'a> TupleView<'a> {
                 .ok_or_else(|| MaterializeError::Tuple(TupleError::MissingValue(name.clone())))?;
             values.insert(name.clone(), scalar_ref.to_owned()?);
         }
-        Tuple::new((*self.heading).clone(), values).map_err(MaterializeError::Tuple)
+        Tuple::from_map((*self.heading).clone(), values).map_err(MaterializeError::Tuple)
     }
 
     /// Returns the value of the named attribute, or `None` if the heading has
