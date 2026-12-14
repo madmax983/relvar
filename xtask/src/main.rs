@@ -5,6 +5,7 @@
 //! around a `cargo xtask` call, so running the same task locally runs the
 //! same commands CI runs. See `xtask/README.md`.
 
+mod edge;
 mod step;
 mod tasks;
 mod verus;
@@ -72,6 +73,10 @@ enum Task {
     },
     /// API docs into target/doc with an index page (workflow "Documentation").
     Docs,
+    /// The edge prerelease from HEAD into target/edge: every crate packaged
+    /// as `<version>-edge.<commits>`, the API docs and release notes
+    /// (workflow "Edge release", ADR 0009). Publishes nothing.
+    Edge,
 }
 
 fn main() -> Result<()> {
@@ -112,6 +117,10 @@ fn run(task: Task, root: &Path, dry_run: bool) -> Result<()> {
                 return Ok(());
             }
             return tasks::write_docs_index(&doc_dir);
+        }
+        Task::Edge => {
+            let target = target_dir(root)?;
+            return edge::run(root, &target, &target.join("edge"), dry_run);
         }
     };
     run_all(&steps, root, dry_run)
@@ -157,6 +166,7 @@ mod tests {
             "model-check",
             "dst",
             "docs",
+            "edge",
         ] {
             Cli::try_parse_from(["cargo xtask", name]).expect(name);
         }
@@ -201,6 +211,7 @@ mod tests {
                 nightly: true,
             },
             Task::Docs,
+            Task::Edge,
         ] {
             run(task, &root, true).expect("dry run");
         }

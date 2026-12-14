@@ -137,7 +137,7 @@ let raw_val = id.observer()?; // ScalarValue::Int(42)
 
 ```bash
 # Clone the repository
-git clone https://github.com/yourusername/relvar.git
+git clone https://github.com/madmax983/relvar.git
 cd relvar
 
 # Build the project
@@ -149,6 +149,23 @@ cargo test
 # Run the demo
 cargo run --example demo
 ```
+
+### Edge channel
+
+Relvar is not on crates.io yet. The `edge` prerelease follows trunk: it
+moves to every trunk commit that passes CI and the TTM verification, so it
+may break at any time. Depend on it from git (your `Cargo.lock` pins the
+exact commit):
+
+```toml
+[dependencies]
+relvar = { git = "https://github.com/madmax983/relvar", tag = "edge" }
+```
+
+The [edge release](https://github.com/madmax983/relvar/releases/tag/edge)
+also carries each crate as `cargo package` builds it, versioned
+`<version>-edge.<commit count>`, the API docs and `SHA256SUMS`. See
+[ADR 0009](docs/adr/0009-edge-release-channel.md).
 
 ## Quick Start
 
@@ -367,6 +384,10 @@ GitHub Actions automatically runs on every push:
 - **test**: Full test suite on Ubuntu, Windows, macOS
 - **build**: Release build verification
 - **coverage**: Code coverage reporting with Codecov integration
+
+Once CI and the TTM verification pass on trunk, the **Edge release**
+workflow moves the `edge` prerelease to that commit (see Edge channel
+above).
 
 ## Roadmap
 

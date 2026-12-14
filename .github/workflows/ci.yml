@@ -15,9 +15,10 @@ env:
   CARGO_TERM_COLOR: always
 
 # The Rust toolchain is pinned (dtolnay/rust-toolchain@<version>) in every
-# job, here and in docs.yml and verify.yml. A floating `stable` let new
-# clippy lints turn trunk red with no code change. Bump it on purpose, in
-# all three workflows at once, and fix any new lints in the same PR.
+# job, here and in every other workflow (docs, verify, dst-nightly, edge).
+# A floating `stable` let new clippy lints turn trunk red with no code
+# change. Bump it on purpose, in every workflow at once, and fix any new
+# lints in the same PR.
 #
 # Each job's commands live in the xtask crate (`cargo xtask <task>`, see
 # xtask/README.md); this file only installs toolchains, caches and uploads
