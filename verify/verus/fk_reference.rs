@@ -1,5 +1,5 @@
 //! Foreign-key checks on delete and update of the referenced relvar by a
-//! reference index (ADR 0009).
+//! reference index (ADR 0010).
 //!
 //! When a statement changes a referenced relvar `r2` but leaves the
 //! referencing relvar `r1` alone, the runtime

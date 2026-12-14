@@ -1,5 +1,5 @@
 //! Foreign-key checks on delete, update and assignment of the referenced
-//! relvar read the referencing relvar's reference entry (ADR 0009).
+//! relvar read the referencing relvar's reference entry (ADR 0010).
 //!
 //! The key index also keeps, for each foreign key, the exact set of
 //! referencing values in the referenced key's attribute order. When a

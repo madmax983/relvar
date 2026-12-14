@@ -1,4 +1,4 @@
-# ADR 0009: Foreign-key check on delete by reference entry
+# ADR 0010: Foreign-key check on delete by reference entry
 
 - Status: proposed
 - Date: 2026-12-14

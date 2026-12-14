@@ -348,7 +348,7 @@ impl InsertKeyPlan {
     ///
     /// Returns the extracted key values staged for index insertion, followed
     /// by the tuple's values for each of the relation's reference lists (ADR
-    /// 0009), which keep the reference entries exact but are not checked
+    /// 0010), which keep the reference entries exact but are not checked
     /// for uniqueness. The caller must apply them only after the
     /// corresponding write succeeds.
     pub(crate) fn validate_tuple_keys(

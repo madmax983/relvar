@@ -127,5 +127,5 @@ The per-insert cost no longer depends on the referenced relvar's size.
 - Deletes from and updates of a referenced relvar still load the
   referencing relvar to find orphans; a reverse index for that direction
   is possible follow-up work, done in
-  [ADR 0009](0009-foreign-key-check-on-delete-by-reference-entry.md).
+  [ADR 0010](0010-foreign-key-check-on-delete-by-reference-entry.md).
 - No on-disk format or public API change.

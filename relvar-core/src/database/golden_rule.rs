@@ -205,7 +205,7 @@ impl<E: StorageEngine> Database<E> {
     /// relvar did not (and is another relvar) is decided from the
     /// referencing relvar's reference entry when it is present: the foreign
     /// key holds exactly when every referencing value in the entry is a key
-    /// of the referenced relvar's new value (ADR 0009,
+    /// of the referenced relvar's new value (ADR 0010,
     /// `verify/verus/fk_reference.rs`). Callers warm those entries first
     /// with [`warm_referencing_entries`](Self::warm_referencing_entries).
     ///

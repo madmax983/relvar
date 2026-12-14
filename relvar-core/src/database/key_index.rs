@@ -26,7 +26,7 @@
 //! referencing values, permuted into the referenced key's attribute order
 //! ([`reference_attribute_lists`]). When a statement changes the referenced
 //! relvar but not the referencing one, the foreign key holds exactly when
-//! that set is a subset of the new value's keys (ADR 0009), so the
+//! that set is a subset of the new value's keys (ADR 0010), so the
 //! referencing relvar is not loaded. A reference entry is kept by exactly
 //! the same paths as a key entry: it is one more projection of the same
 //! relation.
@@ -60,7 +60,7 @@ use alloc::vec::Vec;
 /// only with an entry for *every* one of its current index lists (its keys,
 /// then its foreign keys' reference lists), so "is the relation indexed?"
 /// is one borrowed lookup. Used for O(1) key-constraint lookups on insert
-/// and for foreign-key checks in both directions (ADR 0005, ADR 0009).
+/// and for foreign-key checks in both directions (ADR 0005, ADR 0010).
 pub(crate) type KeyIndex = HashMap<String, RelationIndex>;
 
 /// The index entries of one relation, one per index list, in the order
@@ -339,7 +339,7 @@ impl<E: StorageEngine> Database<E> {
     /// Warm the reference entries of every relvar that references one of
     /// `changed` through a foreign key and is not itself in `changed`, so
     /// the statement check can decide those foreign keys without loading
-    /// the referencing relvar (ADR 0009).
+    /// the referencing relvar (ADR 0010).
     ///
     /// Best effort, like [`warm_foreign_key_targets`](Self::warm_foreign_key_targets):
     /// a target whose warm fails keeps no entry, and the check falls back
