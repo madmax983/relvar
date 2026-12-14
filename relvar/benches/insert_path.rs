@@ -356,6 +356,101 @@ fn bench_mem_fk_single_by_referenced_size(c: &mut Criterion) {
     group.finish();
 }
 
+/// [`mem_db_with_fk_sized`] (100 departments) with `employees` employees,
+/// all in departments 0..50, so departments 50..100 are unreferenced.
+fn mem_db_with_employees(employees: i64) -> relvar::Database<relvar::InMemoryEngine> {
+    let mut db = mem_db_with_fk_sized(100);
+    let tuples: Vec<Tuple> = (0..employees).map(|i| make_referencing(i, 50)).collect();
+    db.bulk_insert("EMP", tuples).unwrap();
+    db
+}
+
+fn make_referencing(i: i64, departments: i64) -> Tuple {
+    tuple! {
+        emp_id: i,
+        name: format!("Employee_{}", i),
+        dept_id: i % departments,
+        salary: 50000.0 + (i as f64 * 100.0)
+    }
+}
+
+/// Deletes 10 unreferenced departments, one autocommit `delete` each.
+fn delete_ten_departments<E: relvar::StorageEngine>(db: &mut relvar::Database<E>) {
+    for dept in 50..60i64 {
+        db.delete("DEPT", |t| t.get("id") == Some(&ScalarValue::Int(dept)))
+            .unwrap();
+    }
+}
+
+/// ADR 0009: 10 autocommit deletes from DEPT (the referenced relvar) while
+/// EMP (the referencing relvar) grows. Each delete used to load and scan
+/// EMP to look for orphans; with the reference entry it reads the set of
+/// referenced departments instead, so the cost should not grow with EMP.
+fn bench_mem_delete_referenced_by_referencing_size(c: &mut Criterion) {
+    let mut group = c.benchmark_group("v13_mem_delete_referenced_by_referencing_size");
+    group.measurement_time(Duration::from_secs(2));
+    group.sample_size(20);
+    for employees in [1_000i64, 10_000, 100_000] {
+        group.throughput(Throughput::Elements(10));
+        group.bench_with_input(
+            BenchmarkId::from_parameter(employees),
+            &employees,
+            |b, &employees| {
+                b.iter_batched(
+                    || {
+                        let mut db = mem_db_with_employees(employees);
+                        // Warm the index as a long-lived database has.
+                        db.delete("DEPT", |_| false).unwrap();
+                        db
+                    },
+                    // Returned, not dropped here: dropping a large EMP would
+                    // swamp the deletes being measured.
+                    |mut db| {
+                        delete_ten_departments(&mut db);
+                        black_box(db)
+                    },
+                    BatchSize::LargeInput,
+                );
+            },
+        );
+    }
+    group.finish();
+}
+
+/// [`bench_mem_delete_referenced_by_referencing_size`] on the persistent
+/// engine.
+fn bench_delete_referenced_by_referencing_size(c: &mut Criterion) {
+    let mut group = c.benchmark_group("v13_delete_referenced_by_referencing_size");
+    group.measurement_time(Duration::from_secs(5));
+    group.sample_size(10);
+    for employees in [1_000i64, 10_000] {
+        group.throughput(Throughput::Elements(10));
+        group.bench_with_input(
+            BenchmarkId::from_parameter(employees),
+            &employees,
+            |b, &employees| {
+                b.iter_batched(
+                    || {
+                        let (dir, mut db) = create_db();
+                        with_fk(&mut db);
+                        let tuples: Vec<Tuple> =
+                            (0..employees).map(|i| make_referencing(i, 50)).collect();
+                        db.bulk_insert("EMP", tuples).unwrap();
+                        db.delete("DEPT", |_| false).unwrap();
+                        (dir, db)
+                    },
+                    |(dir, mut db)| {
+                        delete_ten_departments(&mut db);
+                        black_box((dir, db))
+                    },
+                    BatchSize::PerIteration,
+                );
+            },
+        );
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_single_inserts,
@@ -367,5 +462,7 @@ criterion_group!(
     bench_bulk_insert_fk,
     bench_mem_fk_bulk,
     bench_mem_fk_single_by_referenced_size,
+    bench_mem_delete_referenced_by_referencing_size,
+    bench_delete_referenced_by_referencing_size,
 );
 criterion_main!(benches);

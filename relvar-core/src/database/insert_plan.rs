@@ -14,9 +14,8 @@
 //!   The laziness keeps load-failure precedence identical to the old
 //!   per-tuple loader (a failing load still surfaces after the current
 //!   tuple's heading/type/CHECK checks).
-//! - [`InsertKeyPlan`]: the key attribute lists and key-index lookup keys
-//!   (no per-tuple allocation of the `(relation name, key attributes)`
-//!   lookup key).
+//! - [`InsertKeyPlan`]: the key attribute lists (one index lookup of the
+//!   relation per tuple, by borrowed name, then one per key).
 //!
 //! Semantics are identical to the unbatched validators: same checks, same
 //! per-tuple order (heading, type, CHECK, foreign keys, then keys), same
@@ -31,7 +30,8 @@ use crate::constraints::{
 use crate::database::Database;
 use crate::database::golden_rule::foreign_key_violation;
 use crate::database::key_index::{
-    KeyIndex, StagedKeyValues, extract_key_values, key_attribute_lists, key_extraction_error,
+    KeyIndex, StagedKeyValues, extract_key_values, foreign_key_alignment, key_attribute_lists,
+    key_extraction_error,
 };
 use crate::error::DatabaseError;
 use crate::storage_engine::StorageEngine;
@@ -121,33 +121,8 @@ fn indexed_foreign_key<'a, E: StorageEngine>(
     db: &'a Database<E>,
     fk: &'a ForeignKey,
 ) -> Option<IndexedForeignKey<'a>> {
-    let referenced = fk.referenced_relation_name();
-    let referenced_attributes = fk.referenced_attributes();
-    let constraints = db.constraints.get_key_constraints(referenced)?;
-    let key_attributes = constraints
-        .primary_key()
-        .map(|pk| pk.attributes())
-        .into_iter()
-        .chain(
-            constraints
-                .candidate_keys()
-                .iter()
-                .map(|ck| ck.attributes()),
-        )
-        .find(|key| {
-            key.len() == referenced_attributes.len()
-                && key.iter().all(|a| referenced_attributes.contains(a))
-        })?;
-    let mut probe_attributes = Vec::with_capacity(key_attributes.len());
-    for key_attribute in key_attributes {
-        let position = referenced_attributes
-            .iter()
-            .position(|a| a == key_attribute)?;
-        probe_attributes.push(fk.foreign_key_attributes().get(position)?);
-    }
-    let (_, referenced_keys) = db
-        .key_index
-        .get_key_value(&(referenced.to_string(), key_attributes.to_vec()))?;
+    let (key_attributes, probe_attributes) = foreign_key_alignment(&db.constraints, fk)?;
+    let referenced_keys = db.index_entry(fk.referenced_relation_name(), key_attributes)?;
     Some(IndexedForeignKey {
         probe_attributes,
         referenced_keys,
@@ -324,25 +299,13 @@ impl<'a, E: StorageEngine> InsertContentPlan<'a, E> {
     }
 }
 
-/// One key constraint with its index lookup key precomputed.
+/// One key constraint of the plan.
 struct PlannedKey {
     /// Whether this is the primary key (selects the violation error).
     is_primary: bool,
-    /// Key attributes, cloned once per batch.
+    /// Key attributes, cloned once per batch; also the entry's lookup key
+    /// in the relation's [`RelationIndex`](crate::database::key_index::RelationIndex).
     attributes: Vec<String>,
-    /// Precomputed `(relation name, key attributes)` index lookup key.
-    index_key: (String, Vec<String>),
-}
-
-impl PlannedKey {
-    fn new(relation_name: &str, is_primary: bool, attributes: &[String]) -> Self {
-        let attributes = attributes.to_vec();
-        Self {
-            is_primary,
-            index_key: (relation_name.to_string(), attributes.clone()),
-            attributes,
-        }
-    }
 }
 
 /// Prepared per-batch validation state for key constraints.
@@ -352,24 +315,30 @@ impl PlannedKey {
 /// [`validate_tuple_keys`](Self::validate_tuple_keys) per tuple. Same
 /// errors as the previous per-tuple key validation.
 pub(crate) struct InsertKeyPlan {
+    relation_name: String,
     planned_keys: Vec<PlannedKey>,
 }
 
 impl InsertKeyPlan {
-    /// Precompute the key attribute lists and index lookup keys for
-    /// `relation_name`. The caller must have warmed the key index first
-    /// (see `ensure_key_index`); no writes may happen between warming and
-    /// the per-tuple checks.
+    /// Precompute the key attribute lists for `relation_name`. The caller
+    /// must have warmed the key index first (see `ensure_key_index`); no
+    /// writes may happen between warming and the per-tuple checks.
     pub(crate) fn prepare<E: StorageEngine>(db: &Database<E>, relation_name: &str) -> Self {
         let mut planned_keys = Vec::new();
         // Primary key first, then candidate keys — the same ordering the
         // previous per-tuple validation used.
         if let Some(key_lists) = key_attribute_lists(db, relation_name) {
             for (is_primary, attributes) in key_lists {
-                planned_keys.push(PlannedKey::new(relation_name, is_primary, &attributes));
+                planned_keys.push(PlannedKey {
+                    is_primary,
+                    attributes,
+                });
             }
         }
-        Self { planned_keys }
+        Self {
+            relation_name: relation_name.to_string(),
+            planned_keys,
+        }
     }
 
     /// Validate key constraints for one tuple against the key index.
@@ -377,8 +346,11 @@ impl InsertKeyPlan {
     /// `batch_sets` tracks key values seen earlier in the current batch (one
     /// set per key) so bulk inserts still catch within-batch duplicates.
     ///
-    /// Returns the extracted key values staged for index insertion; the
-    /// caller must apply them only after the corresponding write succeeds.
+    /// Returns the extracted key values staged for index insertion, followed
+    /// by the tuple's values for each of the relation's reference lists (ADR
+    /// 0010), which keep the reference entries exact but are not checked
+    /// for uniqueness. The caller must apply them only after the
+    /// corresponding write succeeds.
     pub(crate) fn validate_tuple_keys(
         &self,
         key_index: &KeyIndex,
@@ -389,16 +361,25 @@ impl InsertKeyPlan {
             batch_sets.push(HashSet::new());
         }
 
-        let mut staged = Vec::with_capacity(self.planned_keys.len());
-        for (planned, seen) in self.planned_keys.iter().zip(batch_sets.iter_mut()) {
+        // The caller warmed the index before the key phase, so the
+        // relation's entries exist: its key lists first, in the plan's
+        // order, then its reference lists.
+        let index = key_index.get(&self.relation_name);
+        debug_assert!(index.is_some());
+        let lists = index.map_or(&[][..], |index| index.lists.as_slice());
+        let mut staged = Vec::with_capacity(lists.len().max(self.planned_keys.len()));
+        for (position, (planned, seen)) in self
+            .planned_keys
+            .iter()
+            .zip(batch_sets.iter_mut())
+            .enumerate()
+        {
             let values =
                 extract_key_values(&planned.attributes, tuple).map_err(key_extraction_error)?;
-            // The caller warmed the index before the key phase, so the
-            // entry exists.
-            debug_assert!(key_index.contains_key(&planned.index_key));
-            let dominated = key_index
-                .get(&planned.index_key)
-                .is_some_and(|existing| existing.contains(&values))
+            let dominated = lists
+                .get(position)
+                .filter(|list| list.attributes == planned.attributes)
+                .is_some_and(|list| list.values.contains(&values))
                 || !seen.insert(values.clone());
             if dominated {
                 return Err(if planned.is_primary {
@@ -407,7 +388,10 @@ impl InsertKeyPlan {
                     DatabaseError::Constraint(ConstraintManagerError::CandidateKeyViolation)
                 });
             }
-            staged.push((planned.attributes.clone(), values));
+            staged.push(values);
+        }
+        for list in lists.iter().skip(self.planned_keys.len()) {
+            staged.push(extract_key_values(&list.attributes, tuple).map_err(key_extraction_error)?);
         }
         Ok(staged)
     }

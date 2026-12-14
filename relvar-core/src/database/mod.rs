@@ -157,8 +157,8 @@ pub struct Database<E: StorageEngine> {
     pub(crate) transaction_isolation: Option<IsolationLevel>,
     /// In-memory key index for O(1) key-constraint lookups (#23).
     ///
-    /// Maps `(relation name, key attributes)` to the set of key values
-    /// present in the relation. Maintained on every write path; see the
+    /// Maps each relation, then each of its key and reference attribute
+    /// lists, to the set of those values present in the relation. Maintained on every write path; see the
     /// [`key_index`](self::key_index) module.
     pub(crate) key_index: KeyIndex,
     /// Snapshot of [`key_index`](Self::key_index) taken at

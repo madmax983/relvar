@@ -143,7 +143,10 @@ impl<E: StorageEngine> Database<E> {
             manager.set_key_constraints(engine, relation_name, constraints)
         })?;
         // (Re)build the key index from current data so subsequent inserts
-        // validate against O(1) lookups (#23).
+        // validate against O(1) lookups (#23). Relvars referencing this one
+        // keep their reference entries in its key order (ADR 0010), which
+        // the new declaration may change: drop them to be rebuilt on use.
+        self.remove_referencing_entries(relation_name);
         self.rebuild_key_index(relation_name)?;
         Ok(())
     }
@@ -212,7 +215,10 @@ impl<E: StorageEngine> Database<E> {
         self.ensure_complete()?;
         self.change_constraints(|manager, engine| {
             manager.set_foreign_key_constraints(engine, relation_name, constraints)
-        })
+        })?;
+        // The relation's reference entries follow its foreign keys (ADR
+        // 0010): rebuild its entries for the new declaration.
+        self.rebuild_key_index(relation_name)
     }
 
     /// Set type constraints for an attribute.

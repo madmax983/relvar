@@ -22,25 +22,25 @@ use crate::values::{Relation, ScalarValue, Tuple};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 /// In-memory engine that counts loads of one relvar and can fail inserts.
-struct CountingEngine {
-    inner: InMemoryEngine,
-    watched: &'static str,
-    loads: AtomicUsize,
+pub(super) struct CountingEngine {
+    pub(super) inner: InMemoryEngine,
+    pub(super) watched: &'static str,
+    pub(super) loads: AtomicUsize,
     /// Fail every `insert_tuple` once this many inserts have succeeded.
-    fail_inserts_after: Option<usize>,
-    inserts: usize,
+    pub(super) fail_inserts_after: Option<usize>,
+    pub(super) inserts: usize,
     /// Fail this many of the next loads of the watched relvar.
-    fail_loads: AtomicUsize,
+    pub(super) fail_loads: AtomicUsize,
     /// Fail every `store_relation`.
-    fail_stores: bool,
+    pub(super) fail_stores: bool,
     /// Fail commits; the engine rolls the transaction back.
-    fail_commits: bool,
+    pub(super) fail_commits: bool,
     /// Fail rollbacks; the engine keeps (commits) the transaction's writes.
-    fail_rollbacks: bool,
+    pub(super) fail_rollbacks: bool,
 }
 
 impl CountingEngine {
-    fn new(watched: &'static str) -> Self {
+    pub(super) fn new(watched: &'static str) -> Self {
         Self {
             inner: InMemoryEngine::new(),
             watched,
@@ -429,7 +429,7 @@ fn self_referencing_foreign_key_still_sees_the_batch() {
 // --- Fallback and failure paths -----------------------------------------
 
 fn has_dept_entry<E: StorageEngine>(db: &Database<E>) -> bool {
-    db.key_index.keys().any(|(name, _)| name == "DEPT")
+    db.key_index.contains_key("DEPT")
 }
 
 #[test]

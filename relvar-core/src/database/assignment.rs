@@ -270,6 +270,8 @@ impl<E: StorageEngine> Database<E> {
             .iter()
             .map(|(name, relation)| (name.as_str(), relation))
             .collect();
+        let changed: Vec<&str> = finals.iter().map(|(name, _)| name.as_str()).collect();
+        self.warm_referencing_entries(&changed);
         self.validate_foreign_keys_for_changes(&changes, ForeignKeyScope::All)?;
 
         // 4. Write every final value as one guarded statement: several
