@@ -79,8 +79,9 @@ where
 /// deterministically), so only the values are decoded and the tuple shares the
 /// cached `Arc`. Any other record is decoded in full and replaces the cache.
 ///
-/// Every tuple is still built with [`Tuple::new`], which checks that the
-/// values conform to the heading exactly as the full decode does, so a corrupt
+/// Every tuple is still built with [`Tuple::from_map`], which checks that the
+/// values conform to the heading exactly as the full decode does (and keeps
+/// the decoded map instead of rebuilding it), so a corrupt
 /// or non-conforming record is rejected on both paths. The on-disk format is
 /// unchanged.
 #[derive(Debug, Default)]
@@ -110,7 +111,7 @@ impl HeadingCache {
             }
         };
         let values: BTreeMap<String, ScalarValue> = deserialize_bounded(values_bytes)?;
-        Tuple::new(heading, values).map_err(|e| HeapError::Serialization(e.to_string()))
+        Tuple::from_map(heading, values).map_err(|e| HeapError::Serialization(e.to_string()))
     }
 }
 

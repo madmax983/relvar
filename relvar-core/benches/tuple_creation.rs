@@ -1,7 +1,8 @@
-use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use relvar_core::types::{RelationType, ScalarType, TupleType};
 use relvar_core::values::{Relation, ScalarValue, Tuple};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::hint::black_box;
 use std::sync::Arc;
 
 fn bench_tuple_new(c: &mut Criterion) {
@@ -100,5 +101,41 @@ fn bench_relation_from_tuples(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_tuple_new, bench_relation_from_tuples);
+/// Building a tuple from an owned `BTreeMap` (what heap decode does, #1259):
+/// `Tuple::new` re-inserts every value into a fresh map, `Tuple::from_map`
+/// validates and keeps the caller's map. Map construction is setup.
+fn bench_tuple_from_owned_map(c: &mut Criterion) {
+    let mut group = c.benchmark_group("tuple_from_owned_map");
+    for degree in [4usize, 16, 50] {
+        let mut heading = TupleType::new();
+        let mut values = BTreeMap::new();
+        for i in 0..degree {
+            heading = heading.with_attribute(format!("attr_{i}"), ScalarType::Int);
+            values.insert(format!("attr_{i}"), ScalarValue::Int(i as i64));
+        }
+        let heading = Arc::new(heading);
+        group.bench_with_input(BenchmarkId::new("new", degree), &degree, |b, _| {
+            b.iter_batched(
+                || values.clone(),
+                |values| Tuple::new(Arc::clone(&heading), black_box(values)),
+                BatchSize::SmallInput,
+            );
+        });
+        group.bench_with_input(BenchmarkId::new("from_map", degree), &degree, |b, _| {
+            b.iter_batched(
+                || values.clone(),
+                |values| Tuple::from_map(Arc::clone(&heading), black_box(values)),
+                BatchSize::SmallInput,
+            );
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    bench_tuple_new,
+    bench_relation_from_tuples,
+    bench_tuple_from_owned_map
+);
 criterion_main!(benches);

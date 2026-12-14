@@ -160,6 +160,40 @@ pub proof fn lemma_insert_requires_conformance(r: Relation, t: Tuple)
     assert(insert(r, t).body.contains(t));
 }
 
+/// The runtime's conformance check is exactly `conforms`.
+///
+/// `check_conformance` in `relvar-core/src/values/tuple.rs` (run by
+/// `Tuple::new`, `Tuple::from_map` and `Tuple` deserialization) checks that
+/// every value names a heading attribute and has that attribute's type, and
+/// then compares counts instead of looking up every heading attribute. The
+/// count stands in for "no attribute is missing" (RM Proscription 4) only
+/// because the first check makes the tuple's attributes a subset of the
+/// heading's. This lemma proves the shortcut sound (a tuple that passes
+/// conforms) and complete (a conforming tuple passes).
+pub proof fn lemma_conformance_check_exact(t: Tuple, h: Heading)
+    ensures
+        conforms(t, h) <==> {
+            &&& forall|a: Name| #[trigger]
+                t.dom().contains(a) ==> h.dom().contains(a) && type_of(t[a]) == h[a]
+            &&& t.dom().len() == h.dom().len()
+        },
+{
+    if forall|a: Name| #[trigger]
+        t.dom().contains(a) ==> h.dom().contains(a) && type_of(t[a]) == h[a] {
+        if t.dom().len() == h.dom().len() {
+            assert forall|a: Name| h.dom().contains(a) implies #[trigger] t.dom().contains(a) by {
+                if !t.dom().contains(a) {
+                    // The tuple's attributes would then fit in the heading
+                    // minus `a`, which has one attribute fewer.
+                    assert(t.dom().subset_of(h.dom().remove(a)));
+                    vstd::set_lib::lemma_len_subset(t.dom(), h.dom().remove(a));
+                }
+            }
+            assert(t.dom() =~= h.dom());
+        }
+    }
+}
+
 /// Inserting a conforming tuple preserves well-formedness.
 pub proof fn lemma_insert_wf(r: Relation, t: Tuple)
     requires

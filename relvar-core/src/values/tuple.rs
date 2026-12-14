@@ -169,11 +169,7 @@ impl TryFrom<TupleUnchecked> for Tuple {
     /// Accepts the decoded tuple only if its values exactly conform to its
     /// heading: the same attribute names, each value of its declared type.
     fn try_from(unchecked: TupleUnchecked) -> Result<Self, Self::Error> {
-        check_conformance(&unchecked.tuple_type, &unchecked.values)?;
-        Ok(Self {
-            tuple_type: unchecked.tuple_type,
-            values: unchecked.values,
-        })
+        Self::from_map(unchecked.tuple_type, unchecked.values)
     }
 }
 
@@ -305,6 +301,58 @@ impl Tuple {
             tuple_type,
             values: values_map,
         })
+    }
+
+    /// Creates a tuple from an owned map of attribute values, keeping the map.
+    ///
+    /// Accepts and rejects exactly what [`Tuple::new`] does, with the same
+    /// errors. The difference is cost: [`Tuple::new`] takes any iterator and
+    /// so inserts every value into a fresh map, while `from_map` validates
+    /// `values` in place and moves it into the tuple. Use it when the values
+    /// are already in a `BTreeMap`, for example right after deserializing
+    /// them.
+    ///
+    /// TTM: RM Proscription 4 (no nulls) and the TUPLE type generator; the
+    /// check is proved exact by `lemma_conformance_check_exact` in
+    /// `verify/verus/model.rs`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use relvar_core::types::{ScalarType, TupleType};
+    /// use relvar_core::values::{ScalarValue, Tuple};
+    /// use std::collections::BTreeMap;
+    ///
+    /// let heading = TupleType::new()
+    ///     .with_attribute("id", ScalarType::Int)
+    ///     .with_attribute("name", ScalarType::String);
+    ///
+    /// let mut values = BTreeMap::new();
+    /// values.insert("id".to_string(), ScalarValue::Int(1));
+    /// values.insert("name".to_string(), ScalarValue::String("Alice".to_string()));
+    ///
+    /// let tuple = Tuple::from_map(heading, values).unwrap();
+    /// assert_eq!(tuple.get("id"), Some(&ScalarValue::Int(1)));
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// - [`TupleError::AttributeNotFound`] if `values` names an attribute the
+    ///   heading does not have.
+    /// - [`TupleError::TypeMismatch`] if a value is not of its attribute's
+    ///   type.
+    /// - [`TupleError::MissingValue`] if an attribute of the heading has no
+    ///   value.
+    pub fn from_map<T>(
+        tuple_type: T,
+        values: BTreeMap<String, ScalarValue>,
+    ) -> Result<Self, TupleError>
+    where
+        T: Into<Arc<TupleType>>,
+    {
+        let tuple_type: Arc<TupleType> = tuple_type.into();
+        check_conformance(&tuple_type, &values)?;
+        Ok(Self { tuple_type, values })
     }
 
     /// Creates a tuple skipping all validation checks.
