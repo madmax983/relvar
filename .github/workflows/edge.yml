@@ -1,0 +1,51 @@
+name: Edge release
+
+# Rolling prerelease of trunk (ADR 0009). Once CI and the TTM verification
+# have both passed on a trunk push, `cargo xtask edge` packages every crate
+# as <version>-edge.<commit count> with the API docs and release notes, and
+# publish-edge.sh moves the `edge` tag and GitHub prerelease to that
+# commit. Nothing is published to crates.io.
+
+on:
+  workflow_run:
+    workflows: [CI, Verify TTM invariants]
+    types: [completed]
+    branches: [trunk]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+# One publish at a time. A newer pending run replaces an older pending one,
+# and the publish script never moves the tag backwards.
+concurrency:
+  group: edge-release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  edge:
+    name: Edge release
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/trunk') ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          # The edge version counts commits and the notes diff against the
+          # previous `edge` tag: both need full history and tags.
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the edge release
+        run: cargo xtask edge
+      - name: Publish the edge prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
+        run: .github/scripts/publish-edge.sh
