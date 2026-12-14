@@ -126,5 +126,6 @@ The per-insert cost no longer depends on the referenced relvar's size.
   affected entries on next use. These are error paths.
 - Deletes from and updates of a referenced relvar still load the
   referencing relvar to find orphans; a reverse index for that direction
-  is possible follow-up work.
+  is possible follow-up work, done in
+  [ADR 0009](0009-foreign-key-check-on-delete-by-reference-entry.md).
 - No on-disk format or public API change.

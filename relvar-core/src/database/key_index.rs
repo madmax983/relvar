@@ -1,10 +1,10 @@
 //! In-memory key index for O(1) key-constraint lookups.
 //!
 //! The [`Database`](crate::database::Database) maintains a [`KeyIndex`]
-//! mapping `(relation name, key attributes)` to the set of key values
-//! currently present in the relation. Key validation on insert consults this
-//! index instead of loading the whole relation, which keeps insertion O(1)
-//! per tuple rather than O(N).
+//! mapping each relation name, then each of its key attribute lists, to the
+//! set of key values currently present in the relation. Key validation on
+//! insert consults this index instead of loading the whole relation, which
+//! keeps insertion O(1) per tuple rather than O(N).
 //!
 //! The index is:
 //! - populated when key constraints are set
@@ -21,6 +21,16 @@
 //! - dropped for a relation whenever a write to it fails part way or
 //!   cannot be undone, so it is rebuilt from storage on next use.
 //!
+//! Besides one entry per declared key, a relation with foreign keys to
+//! other relvars has one *reference entry* per foreign key: the set of its
+//! referencing values, permuted into the referenced key's attribute order
+//! ([`reference_attribute_lists`]). When a statement changes the referenced
+//! relvar but not the referencing one, the foreign key holds exactly when
+//! that set is a subset of the new value's keys (ADR 0009), so the
+//! referencing relvar is not loaded. A reference entry is kept by exactly
+//! the same paths as a key entry: it is one more projection of the same
+//! relation.
+//!
 //! Invariant: while an entry `(R, K)` is present it holds exactly the
 //! `K`-values of `R`'s current value as this `Database` sees it. Key checks
 //! need "no missing values" (else a duplicate slips in); foreign-key checks
@@ -33,7 +43,9 @@
 //! trait changes.
 
 use crate::collections::{HashMap, HashSet};
-use crate::constraints::{ConstraintManagerError, KeyConstraintError};
+use crate::constraints::{
+    ConstraintManager, ConstraintManagerError, ForeignKey, KeyConstraintError,
+};
 use crate::database::Database;
 use crate::error::DatabaseError;
 use crate::storage_engine::StorageEngine;
@@ -42,18 +54,50 @@ use alloc::string::String;
 use alloc::string::ToString;
 use alloc::vec::Vec;
 
-/// In-memory index of key values per relation.
+/// In-memory index of key and reference values, per relation.
 ///
-/// Maps `(relation name, key attributes)` to the set of key values present
-/// in the relation. Used for O(1) key-constraint lookups on insert.
-pub(crate) type KeyIndex = HashMap<(String, Vec<String>), HashSet<Vec<ScalarValue>>>;
+/// Maps a relation name to its [`RelationIndex`]. A relation is present
+/// only with an entry for *every* one of its current index lists (its keys,
+/// then its foreign keys' reference lists), so "is the relation indexed?"
+/// is one borrowed lookup. Used for O(1) key-constraint lookups on insert
+/// and for foreign-key checks in both directions (ADR 0005, ADR 0009).
+pub(crate) type KeyIndex = HashMap<String, RelationIndex>;
 
-/// Key values staged for index insertion: `(key attributes, key values)`.
+/// The index entries of one relation, one per index list, in the order
+/// [`index_attribute_lists`] gives: the key lists (primary key first, as
+/// [`key_attribute_lists`] orders them), then the reference lists. Insert
+/// plans stage values positionally in this order, so a relation has few
+/// lists and they are found by a short scan, not by hashing.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RelationIndex {
+    pub(crate) lists: Vec<IndexedList>,
+}
+
+/// One index list's entry: the list's values in every tuple of the
+/// relation, as a set.
+#[derive(Debug, Clone)]
+pub(crate) struct IndexedList {
+    pub(crate) attributes: Vec<String>,
+    pub(crate) values: HashSet<Vec<ScalarValue>>,
+}
+
+impl RelationIndex {
+    /// The entry for `attributes`, if the relation indexes that list.
+    pub(crate) fn entry(&self, attributes: &[String]) -> Option<&HashSet<Vec<ScalarValue>>> {
+        self.lists
+            .iter()
+            .find(|list| list.attributes == attributes)
+            .map(|list| &list.values)
+    }
+}
+
+/// Values staged for index insertion: one tuple's values for each of its
+/// relation's index lists, in [`RelationIndex`] order.
 ///
 /// Produced during validation and applied to the index only after the
 /// corresponding write succeeds, so a failed write cannot leave phantom
 /// entries behind.
-pub(crate) type StagedKeyValues = Vec<(Vec<String>, Vec<ScalarValue>)>;
+pub(crate) type StagedKeyValues = Vec<Vec<ScalarValue>>;
 
 /// Extract the key values for `key_attributes` from `tuple`.
 ///
@@ -97,6 +141,105 @@ pub(crate) fn key_attribute_lists<E: StorageEngine>(
     Some(lists)
 }
 
+/// The declared key of `fk`'s referenced relvar that `fk` references, and
+/// `fk`'s referencing attributes permuted into that key's attribute order.
+///
+/// A foreign key references exactly one declared key, compared as sets
+/// (`validate_foreign_key_declaration`), but may list the attributes in
+/// another order. Position `j` of the returned list names the referencing
+/// attribute that maps to the key's `j`-th attribute, so the referencing
+/// values taken in that order compare equal to the matching referenced
+/// tuple's key-index vector (`verify/verus/fk_probe.rs`,
+/// `lemma_probe_vector_matches`).
+///
+/// `None` when no declared key of the referenced relvar has exactly the
+/// referenced attributes.
+pub(crate) fn foreign_key_alignment<'a>(
+    constraints: &'a ConstraintManager,
+    fk: &'a ForeignKey,
+) -> Option<(&'a [String], Vec<&'a String>)> {
+    let referenced_attributes = fk.referenced_attributes();
+    let key_constraints = constraints.get_key_constraints(fk.referenced_relation_name())?;
+    let key_attributes = key_constraints
+        .primary_key()
+        .map(|pk| pk.attributes())
+        .into_iter()
+        .chain(
+            key_constraints
+                .candidate_keys()
+                .iter()
+                .map(|ck| ck.attributes()),
+        )
+        .find(|key| {
+            key.len() == referenced_attributes.len()
+                && key.iter().all(|a| referenced_attributes.contains(a))
+        })?;
+    let mut aligned = Vec::with_capacity(key_attributes.len());
+    for key_attribute in key_attributes {
+        let position = referenced_attributes
+            .iter()
+            .position(|a| a == key_attribute)?;
+        aligned.push(fk.foreign_key_attributes().get(position)?);
+    }
+    Some((key_attributes, aligned))
+}
+
+/// The attribute lists of `relation_name`'s reference entries: for each of
+/// its foreign keys to *another* relvar, the referencing attributes in the
+/// referenced key's attribute order ([`foreign_key_alignment`]), each list
+/// once and none equal to one of the relation's own key lists (that entry
+/// already holds the same projection).
+///
+/// Self-referencing foreign keys have none: their referenced side is the
+/// relation's own new value, which the statement check has in hand.
+pub(crate) fn reference_attribute_lists(
+    constraints: &ConstraintManager,
+    relation_name: &str,
+) -> Vec<Vec<String>> {
+    let Some(foreign_keys) = constraints.get_foreign_key_constraints(relation_name) else {
+        return Vec::new();
+    };
+    let key_lists = constraints.get_key_constraints(relation_name);
+    let is_key_list = |list: &[String]| {
+        key_lists.is_some_and(|keys| {
+            keys.primary_key().is_some_and(|pk| pk.attributes() == list)
+                || keys
+                    .candidate_keys()
+                    .iter()
+                    .any(|ck| ck.attributes() == list)
+        })
+    };
+    let mut lists: Vec<Vec<String>> = Vec::new();
+    for fk in foreign_keys.foreign_keys() {
+        if fk.referenced_relation_name() == relation_name {
+            continue;
+        }
+        let Some((_, aligned)) = foreign_key_alignment(constraints, fk) else {
+            continue;
+        };
+        let list: Vec<String> = aligned.into_iter().cloned().collect();
+        if !is_key_list(&list) && !lists.contains(&list) {
+            lists.push(list);
+        }
+    }
+    lists
+}
+
+/// Every attribute list the index keeps an entry for: the relation's key
+/// lists, then its reference lists.
+fn index_attribute_lists<E: StorageEngine>(
+    db: &Database<E>,
+    relation_name: &str,
+) -> Vec<Vec<String>> {
+    let mut lists: Vec<Vec<String>> = key_attribute_lists(db, relation_name)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(_, attributes)| attributes)
+        .collect();
+    lists.extend(reference_attribute_lists(&db.constraints, relation_name));
+    lists
+}
+
 /// Map a key-extraction failure the same way
 /// [`ConstraintManager::validate_key_constraints_single_tuple`] does.
 ///
@@ -111,6 +254,12 @@ impl<E: StorageEngine> Database<E> {
     /// Drops any existing entries for the relation first, so this also
     /// handles key constraints being replaced.
     pub(crate) fn rebuild_key_index(&mut self, relation_name: &str) -> Result<(), DatabaseError> {
+        if index_attribute_lists(self, relation_name).is_empty() {
+            // Nothing to index: skip the load.
+            self.key_index
+                .insert(relation_name.to_string(), RelationIndex::default());
+            return Ok(());
+        }
         let relation = self.engine.load_relation(relation_name)?;
         self.rebuild_key_index_from(relation_name, &relation)
     }
@@ -126,40 +275,40 @@ impl<E: StorageEngine> Database<E> {
         relation: &Relation,
     ) -> Result<(), DatabaseError> {
         self.remove_key_index(relation_name);
-        let Some(key_lists) = key_attribute_lists(self, relation_name) else {
-            return Ok(());
-        };
-        for (_, attributes) in &key_lists {
+        let mut index = RelationIndex::default();
+        for attributes in index_attribute_lists(self, relation_name) {
             let mut values = HashSet::with_capacity(relation.cardinality());
             for tuple in relation.tuples() {
-                values.insert(extract_key_values(attributes, tuple).map_err(key_extraction_error)?);
+                values
+                    .insert(extract_key_values(&attributes, tuple).map_err(key_extraction_error)?);
             }
-            self.key_index
-                .insert((relation_name.to_string(), attributes.clone()), values);
+            index.lists.push(IndexedList { attributes, values });
+        }
+        self.key_index.insert(relation_name.to_string(), index);
+        Ok(())
+    }
+
+    /// Ensure index entries exist for every key and every reference list of
+    /// the relation, building them lazily from stored data when missing.
+    ///
+    /// This is a safety net: the index is normally built eagerly when key
+    /// constraints are set, but a relation whose entries were dropped (a
+    /// failed write, a reopened database) heals itself on the next use
+    /// instead of validating against stale entries.
+    pub(crate) fn ensure_key_index(&mut self, relation_name: &str) -> Result<(), DatabaseError> {
+        if !self.key_index.contains_key(relation_name) {
+            self.rebuild_key_index(relation_name)?;
         }
         Ok(())
     }
 
-    /// Ensure key index entries exist for every key of the relation,
-    /// building them lazily from stored data when missing.
-    ///
-    /// This is a safety net: the index is normally built eagerly when key
-    /// constraints are set, but a relation whose data changed through a
-    /// path that bypassed the index (e.g. direct engine use) heals itself
-    /// on the next keyed write instead of validating against stale entries.
-    pub(crate) fn ensure_key_index(&mut self, relation_name: &str) -> Result<(), DatabaseError> {
-        let missing = match key_attribute_lists(self, relation_name) {
-            None => return Ok(()),
-            Some(lists) => lists.iter().any(|(_, attributes)| {
-                !self
-                    .key_index
-                    .contains_key(&(relation_name.to_string(), attributes.clone()))
-            }),
-        };
-        if missing {
-            self.rebuild_key_index(relation_name)?;
-        }
-        Ok(())
+    /// The entry for `attributes` of `relation_name`, if present.
+    pub(crate) fn index_entry(
+        &self,
+        relation_name: &str,
+        attributes: &[String],
+    ) -> Option<&HashSet<Vec<ScalarValue>>> {
+        self.key_index.get(relation_name)?.entry(attributes)
     }
 
     /// Warm the key-index entries of every relvar that `relation_name`'s
@@ -187,22 +336,74 @@ impl<E: StorageEngine> Database<E> {
         }
     }
 
-    /// Apply staged key values to the index after a successful write.
+    /// Warm the reference entries of every relvar that references one of
+    /// `changed` through a foreign key and is not itself in `changed`, so
+    /// the statement check can decide those foreign keys without loading
+    /// the referencing relvar (ADR 0009).
+    ///
+    /// Best effort, like [`warm_foreign_key_targets`](Self::warm_foreign_key_targets):
+    /// a target whose warm fails keeps no entry, and the check falls back
+    /// to loading it, which raises the same error where it always did.
+    pub(crate) fn warm_referencing_entries(&mut self, changed: &[&str]) {
+        let mut referencing: Vec<String> = Vec::new();
+        for name in changed {
+            for (source, _) in self.constraints.referencing_foreign_keys(name) {
+                if !changed.contains(&source.as_str()) && !referencing.contains(source) {
+                    referencing.push(source.clone());
+                }
+            }
+        }
+        for source in referencing {
+            // Ignored on purpose; see the doc comment.
+            let _ = self.ensure_key_index(&source);
+        }
+    }
+
+    /// Drop the index entries of every relvar whose foreign keys reference
+    /// `relation_name`: their reference entries are in `relation_name`'s key
+    /// order, which a redeclared key may change.
+    pub(crate) fn remove_referencing_entries(&mut self, relation_name: &str) {
+        let referencing: Vec<String> = self
+            .constraints
+            .referencing_foreign_keys(relation_name)
+            .iter()
+            .map(|(source, _)| source.clone())
+            .collect();
+        for source in referencing {
+            self.remove_key_index(&source);
+        }
+    }
+
+    /// Apply staged key and reference values to the index after a
+    /// successful write, one [`StagedKeyValues`] per written tuple.
     ///
     /// Must only be called once the corresponding tuples are stored; never
     /// call it for a write that failed, or the index will hold phantom
-    /// entries.
-    pub(crate) fn apply_staged_key_values(&mut self, relation_name: &str, staged: StagedKeyValues) {
-        for (attributes, values) in staged {
-            self.key_index
-                .entry((relation_name.to_string(), attributes))
-                .or_default()
-                .insert(values);
+    /// entries. Only a present index is updated: an absent one claims
+    /// nothing, and starting one from the staged values alone would miss
+    /// the values already stored. Staged values that do not line up with
+    /// the relation's lists drop its index instead, to be rebuilt on use.
+    pub(crate) fn apply_staged_key_values(
+        &mut self,
+        relation_name: &str,
+        staged: impl IntoIterator<Item = StagedKeyValues>,
+    ) {
+        let Some(index) = self.key_index.get_mut(relation_name) else {
+            return;
+        };
+        for values in staged {
+            if values.len() != index.lists.len() {
+                self.key_index.remove(relation_name);
+                return;
+            }
+            for (list, values) in index.lists.iter_mut().zip(values) {
+                list.values.insert(values);
+            }
         }
     }
 
     /// Drop all key index entries for a relation.
     pub(crate) fn remove_key_index(&mut self, relation_name: &str) {
-        self.key_index.retain(|(name, _), _| name != relation_name);
+        self.key_index.remove(relation_name);
     }
 }

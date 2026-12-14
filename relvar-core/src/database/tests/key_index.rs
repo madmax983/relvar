@@ -19,12 +19,8 @@ fn index_contains(
     attrs: &[&str],
     values: Vec<ScalarValue>,
 ) -> bool {
-    let key = (
-        relation.to_string(),
-        attrs.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-    );
-    db.key_index
-        .get(&key)
+    let attrs: Vec<String> = attrs.iter().map(|s| s.to_string()).collect();
+    db.index_entry(relation, &attrs)
         .is_some_and(|set| set.contains(&values))
 }
 
@@ -141,7 +137,7 @@ fn test_key_index_cleared_on_drop_relvar() {
         .unwrap();
     db.drop_relvar("TEST").unwrap();
 
-    assert!(db.key_index.keys().all(|(name, _)| name != "TEST"));
+    assert!(!db.key_index.contains_key("TEST"));
 
     // Recreate: the old key values must not haunt the new relvar.
     db.create_relvar("TEST", test_rel_type()).unwrap();
@@ -239,8 +235,8 @@ fn test_key_index_replaced_when_constraints_reset() {
 
     assert!(
         db.key_index
-            .keys()
-            .all(|(_, attrs)| attrs != &vec!["id".to_string()])
+            .values()
+            .all(|index| index.entry(&["id".to_string()]).is_none())
     );
 
     // Duplicate id now allowed; duplicate name rejected.
@@ -343,8 +339,7 @@ fn test_key_index_entry_set_matches_relation_contents() {
         .iter()
         .map(|id| vec![ScalarValue::Int(*id)])
         .collect();
-    let key = ("TEST".to_string(), vec!["id".to_string()]);
-    assert_eq!(db.key_index.get(&key), Some(&expected));
+    assert_eq!(db.index_entry("TEST", &["id".to_string()]), Some(&expected));
     assert_eq!(db.query("TEST").unwrap().cardinality(), expected.len());
 }
 

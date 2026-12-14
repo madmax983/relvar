@@ -26,5 +26,6 @@ pub mod scalar;
 pub mod wal;
 pub mod auto_checkpoint;
 pub mod fk_probe;
+pub mod fk_reference;
 pub mod sim_disk;
 pub mod page_journal;

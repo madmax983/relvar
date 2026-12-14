@@ -4,6 +4,7 @@ mod constraint_persistence;
 mod data;
 mod declarative_assertions;
 mod fk_key_index;
+mod fk_reference_index;
 mod golden_rule;
 mod integrity;
 mod key_index;

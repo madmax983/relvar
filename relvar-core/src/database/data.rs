@@ -55,7 +55,7 @@ impl<E: StorageEngine> Database<E> {
         // The key index is updated only once the insert is fully committed:
         // a failed write or a rolled-back assertion must not leave phantom
         // index entries behind.
-        self.apply_staged_key_values(relation_name, staged_keys);
+        self.apply_staged_key_values(relation_name, [staged_keys]);
         Ok(())
     }
 
@@ -199,9 +199,7 @@ impl<E: StorageEngine> Database<E> {
         // Publish the staged index entries only once the batch is fully
         // committed: a failed write or a rolled-back assertion must not
         // leave phantom entries in the key index.
-        for staged in staged_batch {
-            self.apply_staged_key_values(relation_name, staged);
-        }
+        self.apply_staged_key_values(relation_name, staged_batch);
         Ok(())
     }
 
@@ -335,6 +333,7 @@ impl<E: StorageEngine> Database<E> {
         // orphan tuples that reference it -- including its own tuples, via a
         // self-referencing foreign key, which must be checked against the
         // new value on both sides.
+        self.warm_referencing_entries(&[relation_name]);
         self.validate_foreign_keys_for_changes(
             &[(relation_name, &new_relation)],
             ForeignKeyScope::ReferencedOnly,
@@ -467,6 +466,7 @@ impl<E: StorageEngine> Database<E> {
         // key into or out of it, evaluated on the new value (for a
         // self-referencing foreign key, on both sides).
         self.validate_relvar_value(relation_name, &new_relation, false)?;
+        self.warm_referencing_entries(&[relation_name]);
         self.validate_foreign_keys_for_changes(
             &[(relation_name, &new_relation)],
             ForeignKeyScope::All,
