@@ -3,6 +3,13 @@ use relvar_core::types::{ScalarType, TupleType};
 use relvar_storage_core::slotted::{PAGE_FORMAT_VERSION, VersionedSlotEntry, VersionedSlottedPage};
 use std::path::Path;
 
+/// Puts every heap page on its device now, uncommitted changes included, in
+/// the engine's order: the log first (WAL before data).
+pub fn force_heaps_to_disk(engine: &mut PersistentEngine) {
+    engine.flush_wal().unwrap();
+    engine.sync_heaps().unwrap();
+}
+
 pub fn test_rel_type() -> RelationType {
     RelationType::new(
         TupleType::new()

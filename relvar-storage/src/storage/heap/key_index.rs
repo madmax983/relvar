@@ -320,7 +320,7 @@ impl<D: BlockDevice> HeapFile<D> {
 
     /// Visits every live version slot of the heap (any `xmin`/`xmax`) with
     /// its address, version metadata and tuple value.
-    fn for_each_live_version(
+    pub(super) fn for_each_live_version(
         &mut self,
         version_pool: &mut VersionPool,
         visit: &mut dyn FnMut(TupleId, VersionMetadata, Tuple),
@@ -380,6 +380,22 @@ impl<D: BlockDevice> HeapFile<D> {
         tuple: &Tuple,
         version_pool: &mut VersionPool,
     ) -> Result<Vec<VersionMetadata>, HeapError> {
+        let versions = self.version_slots_of(tuple, version_pool)?;
+        Ok(versions.into_iter().map(|(_, version)| version).collect())
+    }
+
+    /// [`versions_of`](Self::versions_of) with the internal address of each
+    /// version. The address never leaves the storage layer (TTM
+    /// Proscription 6).
+    ///
+    /// # Errors
+    ///
+    /// As [`versions_of`](Self::versions_of).
+    pub(crate) fn version_slots_of(
+        &mut self,
+        tuple: &Tuple,
+        version_pool: &mut VersionPool,
+    ) -> Result<Vec<(TupleId, VersionMetadata)>, HeapError> {
         if matches!(self.key_index, KeyIndexState::Unbuilt) {
             self.build_key_index(version_pool)?;
         }
@@ -395,9 +411,9 @@ impl<D: BlockDevice> HeapFile<D> {
         };
         let Some((digest, candidates)) = lookup else {
             // Over capacity: scan the heap.
-            self.for_each_live_version(version_pool, &mut |_, metadata, candidate| {
+            self.for_each_live_version(version_pool, &mut |tuple_id, metadata, candidate| {
                 if candidate == *tuple {
-                    versions.push(metadata);
+                    versions.push((tuple_id, metadata));
                 }
             })?;
             return Ok(versions);
@@ -428,10 +444,11 @@ impl<D: BlockDevice> HeapFile<D> {
             let bytes = slot_bytes(page.data(), entry.offset, entry.length)?;
             let candidate: Tuple = super::deserialize_bounded(bytes)?;
             if candidate == *tuple {
-                versions.push(VersionMetadata {
+                let metadata = VersionMetadata {
                     xmin: entry.xmin,
                     xmax: entry.xmax,
-                });
+                };
+                versions.push((tuple_id, metadata));
             } else if let KeyIndexState::Built(index) = &self.key_index {
                 // Same digest, different tuple: a collision, or a slot that
                 // was reused without the index noticing.

@@ -189,6 +189,9 @@ struct Sim {
     world: SimWorld,
     engine: Option<Engine>,
     policy: AutoCheckpoint,
+    /// Whether heaps keep almost no changed page in memory, so that pages of
+    /// live transactions reach the disk all the time.
+    eager_write_back: bool,
     /// The committed database.
     committed: Db,
     slots: [Option<Live>; SLOTS],
@@ -228,12 +231,14 @@ impl Sim {
                 NonZeroU64::new(1 + rng.below(64 * 1024)).expect("positive"),
             ),
         };
+        let eager_write_back = rng.below(2) == 0;
         let mut sim = Self {
             seed,
             rng,
             world,
             engine: None,
             policy,
+            eager_write_back,
             committed: Db::new(),
             slots: [None, None, None],
             uncertain: None,
@@ -245,6 +250,9 @@ impl Sim {
         sim.world.set_faults_enabled(false);
         let mut engine = PersistentEngine::open_on(sim.world.provider()).expect("open");
         engine.set_auto_checkpoint(policy);
+        if eager_write_back {
+            engine.set_heap_write_back_threshold(1);
+        }
         for name in FIXED {
             engine.create_relation(name, heading()).expect("create");
             sim.committed.insert(name.to_string(), Ids::new());
@@ -252,7 +260,7 @@ impl Sim {
         sim.engine = Some(engine);
         sim.world.set_faults_enabled(true);
         sim.note(format!(
-            "profile {:?}, policy {policy:?}",
+            "profile {:?}, policy {policy:?}, eager write-back {eager_write_back}",
             Profile::of(seed)
         ));
         sim
@@ -661,6 +669,9 @@ impl Sim {
             match PersistentEngine::open_on(self.world.provider()) {
                 Ok(mut engine) => {
                     engine.set_auto_checkpoint(self.policy);
+                    if self.eager_write_back {
+                        engine.set_heap_write_back_threshold(1);
+                    }
                     self.engine = Some(engine);
                     if attempt > 0 {
                         self.steps.recoveries_under_faults += 1;

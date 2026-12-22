@@ -71,12 +71,7 @@ fn delete(engine: &mut PersistentEngine, tuple: &Tuple) -> Result<(), StorageErr
 /// Number of physical version slots of the relation, read from the heap
 /// file (after flushing it).
 fn versions_on_heap(engine: &mut PersistentEngine, dir: &Path) -> usize {
-    engine
-        .storage_manager
-        .write()
-        .unwrap()
-        .flush_heap_files()
-        .unwrap();
+    force_heaps_to_disk(engine);
     heap_version_slots(dir, REL).len()
 }
 
@@ -383,12 +378,7 @@ fn test_key_index_is_rebuilt_after_crash_recovery() {
         let mut engine = engine_with_alice(dir.path());
         let _crashed = engine.begin_transaction().unwrap();
         engine.insert_tuple(REL, bob()).unwrap();
-        engine
-            .storage_manager
-            .write()
-            .unwrap()
-            .flush_heap_files()
-            .unwrap();
+        force_heaps_to_disk(&mut engine);
         // Dropped with the transaction open: a crash.
     }
     let mut engine = PersistentEngine::open(dir.path()).unwrap();

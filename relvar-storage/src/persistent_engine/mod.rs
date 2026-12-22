@@ -16,6 +16,7 @@ use relvar_core::constraints::ConstraintCatalog;
 use relvar_core::storage_engine::{IsolationLevel, RelationMetadata, StorageEngine, StorageError};
 use relvar_core::types::RelationType;
 use relvar_core::values::{Relation, Tuple};
+use relvar_storage_core::device::BlockDevice;
 #[cfg(feature = "std")]
 use std::path::Path;
 
@@ -101,8 +102,10 @@ impl core::fmt::Debug for PersistentSnapshot {
 /// The engine implements ACID properties using standard techniques:
 ///
 /// - **Durability (WAL):** A Write-Ahead Log ensures that all changes are recorded
-///   before being applied to the data files. In the event of a crash, the engine
-///   replays committed transactions and undoes uncommitted ones during recovery.
+///   before being applied to the data files. A commit makes the log durable
+///   with one device flush; the data files follow at the next checkpoint
+///   (ADR 0011). In the event of a crash, the engine redoes committed
+///   transactions and undoes uncommitted ones during recovery.
 /// - **Isolation (MVCC):** Multi-Version Concurrency Control allows multiple
 ///   transactions to read and write simultaneously without locking. What each
 ///   transaction observes is governed by its [`IsolationLevel`]:
@@ -145,6 +148,10 @@ pub struct PersistentEngine<P: DeviceProvider = DefaultProvider> {
     txn_pool: TxnPool,
     /// Set of committed transaction IDs for visibility checks.
     committed_txns: crate::mvcc::CommittedTxns,
+    /// Live transactions whose Begin record is in the log. A transaction
+    /// logs it with its first change, so one that changes nothing writes
+    /// nothing.
+    logged_txns: HashSet<TransactionId>,
     /// Current transaction context for operations.
     current_txn: Option<TransactionId>,
     /// Isolation bookkeeping for live transactions (read/write sets,
@@ -314,6 +321,7 @@ impl<P: DeviceProvider> PersistentEngine<P> {
             next_txn_id: TransactionId::new(recovery_result.max_txn_id.value() + 1),
             txn_pool: TxnPool::new(txn_pool_capacity),
             committed_txns: recovery_result.committed_txns, // Populate from recovery
+            logged_txns: HashSet::new(),
             current_txn: None,
             txn_tracker: RwLock::new(TxnTracker::default()),
             auto_checkpoint: AutoCheckpoint::default(),
@@ -323,6 +331,14 @@ impl<P: DeviceProvider> PersistentEngine<P> {
 
         // Undo transactions the crash left in flight.
         engine.undo_crashed_transactions(&recovery_result.crashed_txns)?;
+        // Then redo what committed transactions changed since the last
+        // checkpoint. The result stays in memory: the log still holds every
+        // change, so a crash before the next checkpoint redoes them again.
+        engine
+            .storage_manager
+            .write()
+            .map_err(|_| StorageError::Other("StorageManager lock poisoned".to_string()))?
+            .redo_committed_changes(recovery_result.committed_changes, &engine.committed_txns)?;
 
         Ok(engine)
     }
@@ -333,8 +349,10 @@ impl<P: DeviceProvider> PersistentEngine<P> {
     ///
     /// The pass runs over every relation, not only those named by the
     /// crashed transactions' WAL records: write records are buffered and
-    /// may never have reached the log, while their heap pages may have.
-    /// (Begin records are always durable, so the crashed set is complete.)
+    /// may never have reached the log. (No heap page reaches its device
+    /// before the log records about it are durable, so every transaction
+    /// that left something on a heap has a Begin record in the log and the
+    /// crashed set is complete.)
     /// It removes versions whose creator never committed and clears
     /// deletion marks whose deleter never committed; at open no
     /// transaction is live, so "never committed" means aborted or crashed.
@@ -425,6 +443,7 @@ impl<P: DeviceProvider> PersistentEngine<P> {
             storage.garbage_collect_every_relation(gc_lsn, committed_txns, txn_pool)?;
         } else {
             storage.garbage_collect_versions(gc_lsn, committed_txns, txn_pool)?;
+            storage.flush_heap_files()?;
         }
         drop(storage);
 
@@ -543,6 +562,10 @@ impl<P: DeviceProvider> PersistentEngine<P> {
     /// caller, after a failed checkpoint (manual or automatic), that
     /// retrying is useless and only a reopen helps.
     ///
+    /// The same holds when a heap flush fails after changed pages had
+    /// already left memory: the operating system may have dropped them.
+    /// Nothing committed is lost, because recovery redoes it from the log.
+    ///
     /// # Examples
     /// ```
     /// use relvar_storage::PersistentEngine;
@@ -553,8 +576,24 @@ impl<P: DeviceProvider> PersistentEngine<P> {
     /// assert!(!engine.needs_reopen());
     /// ```
     #[must_use]
-    pub const fn needs_reopen(&self) -> bool {
+    pub fn needs_reopen(&self) -> bool {
         self.wal.is_indeterminate()
+            || self
+                .storage_manager
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .has_lost_writes()
+    }
+
+    /// Lowers the number of changed pages each heap keeps in memory before
+    /// they go to the device. Simulation and tests use it to put pages of
+    /// live transactions on the device all the time.
+    #[cfg(any(test, feature = "sim"))]
+    pub fn set_heap_write_back_threshold(&mut self, pages: usize) {
+        self.storage_manager
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_write_back_threshold(pages);
     }
 
     /// Runs the automatic checkpoint when the policy says it is due.
@@ -703,10 +742,14 @@ impl<P: DeviceProvider> StorageEngine for PersistentEngine<P> {
         name: &str,
         relation_type: RelationType,
     ) -> Result<(), StorageError> {
+        // The catalog records the log position, which must mean the same
+        // after a crash: make every position before it durable.
+        self.flush_wal()?;
+        let created_lsn = self.wal.current_lsn();
         self.storage_manager
             .write()
             .map_err(|_| StorageError::Other("StorageManager lock poisoned".to_string()))?
-            .create_relation(name, relation_type)
+            .create_relation_at(name, relation_type, created_lsn)
     }
 
     fn drop_relation(&mut self, name: &str) -> Result<(), StorageError> {
@@ -813,28 +856,14 @@ impl<P: DeviceProvider> StorageEngine for PersistentEngine<P> {
         // begin after this snapshot are invisible to it.
         let horizon = self.next_txn_id;
 
-        // Claim the pool slot BEFORE writing the WAL record. If the pool is
-        // exhausted we fail typed without leaving a logged begin behind; if
-        // the WAL write then fails we release the slot again so no live
-        // transaction is stranded.
+        // Nothing is logged yet: the Begin record goes in front of the
+        // transaction's first change (see `log_change`), and no heap page
+        // with that change reaches a device before the record is durable. So
+        // if a crash loses the Begin, nothing on disk carries this id and a
+        // later engine may hand it out again.
         self.txn_pool
             .begin(txn_id, current_lsn, horizon)
             .map_err(StorageError::from)?;
-        if let Err(e) = self.wal.log(WalRecord::Begin { txn_id }) {
-            let _ = self.txn_pool.abort(txn_id);
-            return Err(StorageError::Other(format!("WAL error: {e}")));
-        }
-        // The Begin record must be durable before the transaction writes
-        // anything: recovery seeds the transaction-ID generator from the
-        // WAL, and a Begin lost to the log buffer would let a later engine
-        // reopen reuse this ID — resurrecting this transaction's
-        // uncommitted versions as the new transaction's own writes. A
-        // flush failure releases the pool slot like a log failure does, so
-        // no live transaction is stranded.
-        if let Err(e) = self.wal.flush() {
-            let _ = self.txn_pool.abort(txn_id);
-            return Err(StorageError::Other(format!("WAL flush error: {e}")));
-        }
 
         let mut tracker = self
             .txn_tracker
@@ -957,27 +986,16 @@ impl<P: DeviceProvider> PersistentEngine<P> {
         Ok(None)
     }
 
-    /// Aborts `txn_id`: logs the abort, makes it durable, drops its MVCC
-    /// snapshot and isolation bookkeeping, and clears the ambient context
-    /// when it was this transaction.
+    /// Aborts `txn_id`: logs the abort, drops its MVCC snapshot and isolation
+    /// bookkeeping, and clears the ambient context when it was this
+    /// transaction.
     ///
-    /// The Abort record is logged AND flushed BEFORE any in-memory state
-    /// mutates, mirroring the durable Begin in `begin_transaction`: a
-    /// crash past this point replays the abort from the WAL instead of
-    /// relying on the Begin-with-no-Commit fallback. (If the Abort record
-    /// itself never reaches the WAL — e.g. the process dies before this
-    /// call — recovery still treats the transaction as aborted, since a
-    /// Begin with no Commit replays as aborted — so a lost record resolves
-    /// in the safe direction.)
+    /// The Abort record is not flushed. If a crash loses it, recovery finds a
+    /// Begin with no Commit, which it treats as aborted too, so a lost record
+    /// resolves in the safe direction. A transaction that changed nothing
+    /// logs nothing.
     ///
-    /// A flush failure leaves the transaction live and retryable instead
-    /// of half-aborted: the pool slot is recycled only after the Abort is
-    /// durable. (Leaving the transaction live is the safe choice even
-    /// though the flush may have persisted the record: either durable
-    /// outcome — Abort present, or Begin without Commit — recovers as
-    /// aborted. Letting a later commit proceed after a buffered Abort
-    /// would strand a durable "aborted" record in front of a committed
-    /// transaction's writes.)
+    /// A failure to log leaves the transaction live, so the caller can retry.
     ///
     /// Aborted changes need no physical undo: the aborted transaction
     /// never joins `committed_txns`, so MVCC visibility hides the versions
@@ -986,20 +1004,16 @@ impl<P: DeviceProvider> PersistentEngine<P> {
     /// versions and clears the void marks; a later deleter may overwrite
     /// a void mark directly.
     fn abort_txn(&mut self, txn_id: TransactionId) -> Result<(), StorageError> {
-        self.wal
-            .log(WalRecord::Abort { txn_id })
-            .map_err(|e| StorageError::Other(format!("WAL error: {e}")))?;
-
-        // Durability fence: the abort must survive a crash before the
-        // engine forgets the transaction. A failed flush keeps the
-        // transaction live (see above), so the caller can retry.
-        self.wal
-            .flush()
-            .map_err(|e| StorageError::Other(format!("WAL flush error: {e}")))?;
+        if self.logged_txns.contains(&txn_id) {
+            self.wal
+                .log(WalRecord::Abort { txn_id })
+                .map_err(|e| StorageError::Other(format!("WAL error: {e}")))?;
+        }
 
         // Recycle the transaction's pool slot. A history-ring exhaustion
         // fails typed while the transaction is still live and retryable.
         self.txn_pool.abort(txn_id).map_err(StorageError::from)?;
+        self.logged_txns.remove(&txn_id);
 
         // Recycle the transaction's version records (infallible): its
         // versions stay on disk but invisible, for GC to reclaim.
@@ -1021,8 +1035,12 @@ impl<P: DeviceProvider> PersistentEngine<P> {
         Ok(())
     }
 
-    /// Makes `snapshot`'s transaction durable: WAL commit record, heap flush,
-    /// and MVCC bookkeeping.
+    /// Makes `snapshot`'s transaction durable with one flush of the log, then
+    /// does the MVCC bookkeeping.
+    ///
+    /// Heaps are not flushed: until a checkpoint does that, the log is the
+    /// durable copy of the transaction's changes, and recovery redoes them
+    /// (ADR 0011). A transaction that changed nothing touches no device.
     ///
     /// Ordering contract: the WAL commit record is the single commit
     /// point. No in-memory state claims the transaction is committed
@@ -1049,34 +1067,14 @@ impl<P: DeviceProvider> PersistentEngine<P> {
             return Err(StorageError::from(error));
         }
 
-        // 2. Make all write records durable BEFORE heap pages go out
-        //    (WAL-before-data): a crash must never leave heap pages whose
-        //    log records are still in the buffer.
-        if let Err(error) = self.wal.flush() {
-            let _ = self.abort_txn(snapshot.txn_id);
-            return Err(StorageError::Other(format!("WAL flush error: {error}")));
+        // 2. Nothing logged means nothing changed: there is nothing to make
+        //    durable, and forgetting this commit in a crash loses nothing.
+        if !self.logged_txns.contains(&snapshot.txn_id) {
+            let commit_lsn = self.wal.current_lsn();
+            return self.complete_commit(snapshot, commit_lsn);
         }
 
-        // 3. Flush heap pages while the commit is still undecided: a
-        //    failure here aborts the transaction with nothing durable.
-        //    (The lock guard drops at the end of this statement so the
-        //    abort below can borrow `&mut self`.)
-        let heap_flush = self
-            .storage_manager
-            .write()
-            .map_err(|_| StorageError::Other("StorageManager lock poisoned".to_string()))?
-            .flush_heap_files();
-        if let Err(error) = heap_flush {
-            let _ = self.abort_txn(snapshot.txn_id);
-            return Err(error);
-        }
-
-        // The commit LSN is the pre-append WAL position — no snapshot can
-        // be taken between here and the WAL append (`&mut self`), so every
-        // later snapshot still orders after the commit.
-        let commit_lsn = self.wal.current_lsn();
-
-        // 4. Log the commit record. A failure here aborts with no commit
+        // 3. Log the commit record. A failure here aborts with no commit
         //    record in the WAL.
         if let Err(error) = self.wal.log(WalRecord::Commit {
             txn_id: snapshot.txn_id,
@@ -1085,7 +1083,14 @@ impl<P: DeviceProvider> PersistentEngine<P> {
             return Err(StorageError::Other(format!("WAL error: {error}")));
         }
 
-        // 5. THE COMMIT POINT: the commit record becomes durable. Past this
+        // The commit LSN is the position after the Commit record. A snapshot
+        // taken before now has a lower LSN, even one taken since the
+        // transaction's last change (a begin logs nothing); a snapshot taken
+        // from now on has this one or a higher one.
+        let commit_lsn = self.wal.current_lsn();
+
+        // 4. THE COMMIT POINT: the changes and the commit record become
+        //    durable together (a log flush is atomic). Past this
         //    line the transaction is committed — there is no path back to
         //    "live" or "aborted".
         if let Err(error) = self.wal.flush() {
@@ -1103,7 +1108,7 @@ impl<P: DeviceProvider> PersistentEngine<P> {
             )));
         }
 
-        // 6. Post-commit bookkeeping. Infallible by construction: the
+        // 5. Post-commit bookkeeping. Infallible by construction: the
         //    history ring was pre-flighted, the version release cannot
         //    fail, and the rest is in-memory (lock poisoning is a
         //    bug-state, reported as `Other` like everywhere else).
@@ -1133,6 +1138,7 @@ impl<P: DeviceProvider> PersistentEngine<P> {
             })?;
 
         self.committed_txns.insert(snapshot.txn_id);
+        self.logged_txns.remove(&snapshot.txn_id);
 
         // Bookkeeping: the committed transaction becomes a committed writer
         // of everything it wrote, and joins the commit order used to detect
@@ -1142,16 +1148,22 @@ impl<P: DeviceProvider> PersistentEngine<P> {
                 .txn_tracker
                 .write()
                 .map_err(|_| StorageError::Other("txn tracker lock poisoned".to_string()))?;
-            if let Some(state) = tracker.states.remove(&snapshot.txn_id) {
-                for relation in state.written_relations {
+            let ended = tracker.states.remove(&snapshot.txn_id);
+            if tracker.states.is_empty() {
+                // No live transaction overlaps this one or any earlier one,
+                // so no commit validation will ask about them again.
+                tracker.relation_writers.clear();
+                tracker.commit_order.clear();
+            } else {
+                for relation in ended.into_iter().flat_map(|s| s.written_relations) {
                     tracker
                         .relation_writers
                         .entry(relation)
                         .or_default()
                         .push(snapshot.txn_id);
                 }
+                tracker.commit_order.push(snapshot.txn_id);
             }
-            tracker.commit_order.push(snapshot.txn_id);
         }
 
         if self.current_txn == Some(snapshot.txn_id) {
@@ -1368,7 +1380,8 @@ impl<P: DeviceProvider> PersistentEngine<P> {
         let mut applied = AppliedChanges::default();
         let result = self.apply_relation_diff(name, txn_id, &to_delete, &to_insert, &mut applied);
         if let Err(error) = result {
-            if let Err(undo_error) = self.compensate(name, txn_id, &applied) {
+            let undone = self.compensate(name, txn_id, &to_delete, &to_insert, &applied);
+            if let Err(undo_error) = undone {
                 // The statement's partial effects could not be removed:
                 // committing would publish them, so the transaction ends.
                 let _ = self.abort_txn(txn_id);
@@ -1399,29 +1412,19 @@ impl<P: DeviceProvider> PersistentEngine<P> {
             .map_err(|_| StorageError::Other("StorageManager lock poisoned".to_string()))?;
 
         for version in to_delete {
-            let key_values = postcard::to_allocvec(&version.tuple)
-                .map_err(|e| StorageError::Other(format!("Tuple serialization error: {e}")))?;
-            self.wal
-                .log(WalRecord::Delete {
-                    txn_id,
-                    relation_name: name.to_string(),
-                    key_values,
-                })
-                .map_err(|e| StorageError::Other(format!("WAL error: {e}")))?;
+            let record = delete_record(name, txn_id, &version.tuple)?;
+            log_change(&mut self.wal, &mut self.logged_txns, txn_id, record)?;
+            applied.logged_deletes += 1;
+            make_room(&mut self.wal, &mut manager, name)?;
             let previous = manager.mark_deleted(name, version.tuple_id, txn_id)?;
             applied.deleted.push((version.tuple_id, previous));
         }
 
         for tuple in to_insert {
-            let tuple_data = postcard::to_allocvec(tuple)
-                .map_err(|e| StorageError::Other(format!("Tuple serialization error: {e}")))?;
-            self.wal
-                .log(WalRecord::Insert {
-                    txn_id,
-                    relation_name: name.to_string(),
-                    tuple_data,
-                })
-                .map_err(|e| StorageError::Other(format!("WAL error: {e}")))?;
+            let record = insert_record(name, txn_id, tuple)?;
+            log_change(&mut self.wal, &mut self.logged_txns, txn_id, record)?;
+            applied.logged_inserts += 1;
+            make_room(&mut self.wal, &mut manager, name)?;
             let tuple_id = manager.insert_version(name, tuple, txn_id)?;
             applied.inserted.push(tuple_id);
         }
@@ -1433,10 +1436,16 @@ impl<P: DeviceProvider> PersistentEngine<P> {
     /// from its own transaction (`xmax = txn_id`; after commit such a
     /// version is visible to nobody and GC reclaims it, after abort its
     /// creator never committed). Claims no version records.
+    ///
+    /// The statement's log records are undone too, by logging the opposite
+    /// changes: the transaction may still commit, and recovery would redo
+    /// them.
     fn compensate(
         &mut self,
         name: &str,
         txn_id: TransactionId,
+        to_delete: &[&crate::storage::manager::VisibleVersion],
+        to_insert: &[&Tuple],
         applied: &AppliedChanges,
     ) -> Result<(), StorageError> {
         let mut manager = self
@@ -1448,6 +1457,14 @@ impl<P: DeviceProvider> PersistentEngine<P> {
         }
         for &tuple_id in applied.inserted.iter().rev() {
             manager.restore_xmax(name, tuple_id, Some(txn_id))?;
+        }
+        for tuple in &to_insert[..applied.logged_inserts] {
+            let record = delete_record(name, txn_id, tuple)?;
+            log_change(&mut self.wal, &mut self.logged_txns, txn_id, record)?;
+        }
+        for version in &to_delete[..applied.logged_deletes] {
+            let record = insert_record(name, txn_id, &version.tuple)?;
+            log_change(&mut self.wal, &mut self.logged_txns, txn_id, record)?;
         }
         Ok(())
     }
@@ -1506,22 +1523,31 @@ impl<P: DeviceProvider> PersistentEngine<P> {
             KeyProbe::Absent => {}
         }
 
-        // Log WAL
-        let tuple_data = postcard::to_allocvec(&tuple)
-            .map_err(|e| StorageError::Other(format!("Tuple serialization error: {}", e)))?;
+        let record = insert_record(name, txn_id, &tuple)?;
+        log_change(&mut self.wal, &mut self.logged_txns, txn_id, record)?;
 
-        self.wal
-            .log(WalRecord::Insert {
-                txn_id,
-                relation_name: name.to_string(),
-                tuple_data,
-            })
-            .map_err(|e| StorageError::Other(format!("WAL error: {}", e)))?;
-
-        self.storage_manager
+        let mut manager = self
+            .storage_manager
             .write()
-            .map_err(|_| StorageError::Other("StorageManager lock poisoned".to_string()))?
-            .insert_tuple(name, tuple, txn_id)?;
+            .map_err(|_| StorageError::Other("StorageManager lock poisoned".to_string()))?;
+        let inserted = make_room(&mut self.wal, &mut manager, name)
+            .and_then(|()| manager.insert_version(name, &tuple, txn_id));
+        drop(manager);
+        if let Err(error) = inserted {
+            // The log says the tuple was inserted, and the transaction may
+            // still commit: log the opposite, or end the transaction.
+            let undone = delete_record(name, txn_id, &tuple).and_then(|record| {
+                log_change(&mut self.wal, &mut self.logged_txns, txn_id, record)
+            });
+            if let Err(undo_error) = undone {
+                let _ = self.abort_txn(txn_id);
+                return Err(StorageError::Other(format!(
+                    "insert failed ({error}) and taking its log record back failed \
+                     ({undo_error}); the transaction was rolled back"
+                )));
+            }
+            return Err(error);
+        }
 
         self.note_write(txn_id, name)?;
 
@@ -1627,10 +1653,80 @@ enum KeyProbe {
     Absent,
 }
 
+/// Logs a change of `txn_id`, preceded by its Begin record if this is the
+/// transaction's first.
+fn log_change<D: BlockDevice>(
+    wal: &mut WalManager<D>,
+    logged_txns: &mut HashSet<TransactionId>,
+    txn_id: TransactionId,
+    record: WalRecord,
+) -> Result<(), StorageError> {
+    let wal_error = |e| StorageError::Other(format!("WAL error: {e}"));
+    if !logged_txns.contains(&txn_id) {
+        wal.log(WalRecord::Begin { txn_id }).map_err(wal_error)?;
+        logged_txns.insert(txn_id);
+    }
+    wal.log(record).map_err(wal_error)?;
+    Ok(())
+}
+
+/// Before a change to relation `name`: if its heap holds too many changed
+/// pages, makes the log durable and hands them to the device.
+///
+/// This is where WAL-before-data is kept outside a checkpoint: with room
+/// made here, the page journal never writes pages back on its own.
+fn make_room<P: DeviceProvider>(
+    wal: &mut WalManager<P::Device>,
+    manager: &mut StorageManager<P>,
+    name: &str,
+) -> Result<(), StorageError> {
+    if !manager.is_write_back_due(name) {
+        return Ok(());
+    }
+    wal.flush()
+        .map_err(|e| StorageError::Other(format!("WAL flush error: {e}")))?;
+    manager.write_back(name)
+}
+
+/// The log record of inserting `tuple` into relation `name`.
+fn insert_record(
+    name: &str,
+    txn_id: TransactionId,
+    tuple: &Tuple,
+) -> Result<WalRecord, StorageError> {
+    Ok(WalRecord::Insert {
+        txn_id,
+        relation_name: name.to_string(),
+        tuple_data: tuple_bytes(tuple)?,
+    })
+}
+
+/// The log record of deleting `tuple` from relation `name`.
+fn delete_record(
+    name: &str,
+    txn_id: TransactionId,
+    tuple: &Tuple,
+) -> Result<WalRecord, StorageError> {
+    Ok(WalRecord::Delete {
+        txn_id,
+        relation_name: name.to_string(),
+        key_values: tuple_bytes(tuple)?,
+    })
+}
+
+fn tuple_bytes(tuple: &Tuple) -> Result<Vec<u8>, StorageError> {
+    postcard::to_allocvec(tuple)
+        .map_err(|e| StorageError::Other(format!("Tuple serialization error: {e}")))
+}
+
 /// Heap changes a `store_relation` statement has applied so far, kept so
 /// a failure part-way can be compensated (statement atomicity).
 #[derive(Debug, Default)]
 struct AppliedChanges {
+    /// How many of the statement's deletions, then insertions, are in the
+    /// log. The last one logged may be missing from the lists below.
+    logged_deletes: usize,
+    logged_inserts: usize,
     /// Versions marked deleted, with their previous `xmax`.
     deleted: Vec<(relvar_storage_core::slotted::TupleId, Option<TransactionId>)>,
     /// Versions inserted.

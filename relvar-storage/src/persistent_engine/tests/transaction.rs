@@ -684,54 +684,30 @@ use crate::wal::{TransactionId, WalRecord};
 use relvar_core::storage_engine::StorageError;
 
 #[test]
-fn test_begin_wal_log_failure_releases_slot() {
+fn test_begin_log_failure_fails_the_first_change_only() {
+    // A begin writes nothing; the Begin record goes in front of the first
+    // change. If it cannot be logged, that change fails with nothing done
+    // and the transaction stays usable.
     let temp_dir = TempDir::new().unwrap();
     let mut engine = PersistentEngine::open(temp_dir.path()).unwrap();
-    let active_before = engine.txn_pool.active_count();
+    engine.create_relation("TEST", test_rel_type()).unwrap();
 
     engine.wal.inject_next_log_failure();
-    let result = engine.begin_transaction();
-    assert!(
-        result.is_err(),
-        "begin must fail when the Begin WAL record cannot be logged"
-    );
-
-    // The pool slot claimed before the WAL write is released: no live
-    // transaction is stranded.
-    assert_eq!(
-        engine.txn_pool.active_count(),
-        active_before,
-        "failed begin must not strand a pool slot"
-    );
-
-    // The engine stays usable.
     let snapshot = engine.begin_transaction().unwrap();
-    engine.rollback_transaction(snapshot).unwrap();
-}
-
-#[test]
-fn test_begin_wal_flush_failure_releases_slot() {
-    let temp_dir = TempDir::new().unwrap();
-    let mut engine = PersistentEngine::open(temp_dir.path()).unwrap();
-    let active_before = engine.txn_pool.active_count();
-
-    // The Begin record is logged, then its durability flush fails: the
-    // slot must still be released (a lost Begin would let recovery reuse
-    // the transaction ID).
-    engine.wal.inject_next_flush_failure();
-    let result = engine.begin_transaction();
     assert!(
-        result.is_err(),
-        "begin must fail when the Begin record cannot be made durable"
+        engine
+            .insert_tuple("TEST", tuple! { id: 1i64, name: "Alice" })
+            .is_err()
     );
-    assert_eq!(
-        engine.txn_pool.active_count(),
-        active_before,
-        "failed begin must not strand a pool slot"
-    );
+    assert_eq!(engine.load_relation("TEST").unwrap().cardinality(), 0);
 
-    let snapshot = engine.begin_transaction().unwrap();
-    engine.rollback_transaction(snapshot).unwrap();
+    engine
+        .insert_tuple("TEST", tuple! { id: 2i64, name: "Bob" })
+        .unwrap();
+    engine.commit_transaction(snapshot).unwrap();
+    drop(engine);
+    let engine = PersistentEngine::open(temp_dir.path()).unwrap();
+    assert_eq!(engine.load_relation("TEST").unwrap().cardinality(), 1);
 }
 
 #[test]
@@ -797,12 +773,11 @@ fn test_commit_point_flush_failure_ends_as_committed() {
         .insert_tuple("TEST", tuple! { id: 1i64, name: "Alice" })
         .unwrap();
 
-    // Commit performs two WAL flushes (write records, then the commit
-    // record): fail the second — the commit point itself. Its outcome is
-    // unknowable (the record may be on stable storage), so the engine
+    // Commit performs one WAL flush, the commit point itself. If it fails
+    // its outcome is unknowable (the record may be on stable storage), so the engine
     // ends the transaction as COMMITTED rather than risk a later
     // recovery resurrecting an "aborted" transaction as committed.
-    engine.wal.inject_flush_failure_in(1);
+    engine.wal.inject_next_flush_failure();
     let result = engine.commit_transaction(snapshot);
     let Err(error) = result else {
         panic!("commit-point flush failure must return Err");
@@ -831,9 +806,13 @@ fn test_commit_point_flush_failure_ends_as_committed() {
 fn test_abort_wal_log_failure_leaves_txn_live() {
     let temp_dir = TempDir::new().unwrap();
     let mut engine = PersistentEngine::open(temp_dir.path()).unwrap();
+    engine.create_relation("TEST", test_rel_type()).unwrap();
 
     let snapshot = engine.begin_transaction().unwrap();
     let txn_id: TransactionId = snapshot.txn_id;
+    engine
+        .insert_tuple("TEST", tuple! { id: 1i64, name: "Alice" })
+        .unwrap();
 
     // The Abort record is logged before any in-memory state mutates, so a
     // log failure leaves the transaction live and retryable.
@@ -860,6 +839,7 @@ fn test_commit_history_preflight_fails_before_durable_commit() {
     let temp_dir = TempDir::new().unwrap();
     let mut engine =
         PersistentEngine::open_with_pool_capacities(temp_dir.path(), 16, 64, 4).unwrap();
+    engine.create_relation("TEST", test_rel_type()).unwrap();
 
     // A long-lived transaction pins the history horizon: every later
     // commit record is newer than its snapshot, so none is evictable.
@@ -868,8 +848,9 @@ fn test_commit_history_preflight_fails_before_durable_commit() {
 
     // Fill the history ring (64 records). Once full, further commits fail
     // their pre-flight and their transactions stay live (wedged pool).
-    for _ in 0..70 {
+    for id in 0..70i64 {
         let snapshot = engine.begin_transaction().unwrap();
+        let _ = engine.insert_tuple("TEST", tuple! { id: id, name: "x" });
         let _ = engine.commit_transaction(snapshot);
     }
     assert_eq!(engine.txn_pool.history_len(), 64);

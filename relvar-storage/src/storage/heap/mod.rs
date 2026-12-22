@@ -36,6 +36,7 @@ use relvar_core::values::{Relation, ScalarValue, Tuple};
 // (Private `use` items are visible to the child test modules via `::*`.)
 use relvar_storage_core::device::BlockDevice;
 use relvar_storage_core::page::frame_page_image;
+use relvar_storage_core::page_journal::JournaledDevice;
 use relvar_storage_core::slotted::{
     MAX_XMAX_SLOT_GROWTH, SlotEntry, SlottedError, SlottedPage, TupleId, USABLE_PAGE_SIZE_V1,
     USABLE_PAGE_SIZE_V2, VERSIONED_PAGE_MAGIC, VersionedSlotEntry, decode_slotted_page,
@@ -55,6 +56,7 @@ use std::path::Path;
 use thiserror::Error;
 
 pub(crate) mod key_index;
+pub(crate) mod redo;
 
 /// Helper for bounded deserialization to prevent allocation bombs.
 /// Limits allocation size to PAGE_SIZE (4KB), preventing DoS from malicious length prefixes.
@@ -343,6 +345,25 @@ impl HeapFile<FileBlockDevice> {
     pub fn open<P: AsRef<Path>>(path: P, relation_type: RelationType) -> Result<Self, HeapError> {
         let device = FileBlockDevice::open(path).map_err(device_error)?;
         Ok(Self::open_on_device(device, relation_type))
+    }
+}
+
+impl<D: BlockDevice, J: BlockDevice> HeapFile<JournaledDevice<D, J>> {
+    /// Changed pages held in memory (see [`JournaledDevice`]).
+    pub(crate) fn dirty_pages(&self) -> usize {
+        self.device.dirty_pages()
+    }
+
+    /// Hands the changed pages to the device, without a flush of the heap.
+    /// Everything in the log about them must be durable first.
+    pub(crate) fn write_back(&mut self) -> Result<(), HeapError> {
+        self.device.write_back().map_err(device_error)
+    }
+
+    /// Whether a failed flush may have lost pages, so that only opening the
+    /// database again helps.
+    pub(crate) fn has_lost_writes(&self) -> bool {
+        self.device.has_lost_writes()
     }
 }
 
@@ -1868,7 +1889,7 @@ impl<D: BlockDevice> HeapFile<D> {
         // Write page back if modified
         if page_modified {
             let written = Self::emit_versioned_page(buffer, page.data(), None)
-                .and_then(|()| self.store_page_bytes(page_id, &buffer.page_image));
+                .and_then(|()| self.write_page_bytes(page_id, &buffer.page_image));
             if let Err(error) = written {
                 self.invalidate_key_index();
                 return Err(error);

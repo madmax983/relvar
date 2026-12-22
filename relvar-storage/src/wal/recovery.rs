@@ -17,9 +17,13 @@
 //!
 //! # Redo and Undo
 //!
-//! **Redo:** Currently handled implicitly - all data modifications are already
-//! on disk because we sync after each transaction commit. Future versions may
-//! implement explicit redo for better performance.
+//! **Redo:** A commit makes only the log durable; heap pages reach the disk
+//! at a checkpoint or when memory runs short (ADR 0011). [`recover`] returns
+//! the changes of committed transactions in log order
+//! ([`RecoveryResult::committed_changes`]), and the caller brings every tuple
+//! they name to the state its last committed change left it in. That is a
+//! statement about the tuple's value, not about a page, so redoing a change
+//! the heap already holds does nothing.
 //!
 //! **Undo:** Performed by the caller (PersistentEngine), which receives the
 //! set of crashed transactions (Begin without Commit/Abort) and physically
@@ -110,12 +114,30 @@ pub struct UncommittedInsert {
     pub tuple_data: Vec<u8>,
 }
 
+/// A change a committed transaction made to one relation, from the log.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommittedChange {
+    /// Where the change is in the log.
+    pub lsn: Lsn,
+    /// The transaction that made it.
+    pub txn_id: TransactionId,
+    /// The relation it changed.
+    pub relation_name: String,
+    /// Whether the tuple was inserted (`true`) or deleted.
+    pub present: bool,
+    /// The serialized tuple.
+    pub tuple_data: Vec<u8>,
+}
+
 /// Result of recovery process.
 #[derive(Debug)]
 pub struct RecoveryResult {
     /// The committed transactions (for MVCC visibility): the Commit
     /// records, plus every id below the last checkpoint's watermark.
     pub committed_txns: CommittedTxns,
+    /// Every logged change of a committed transaction, in log order, for the
+    /// caller to redo.
+    pub committed_changes: Vec<CommittedChange>,
     /// List of uncommitted inserts that need to be undone.
     pub uncommitted_inserts: Vec<UncommittedInsert>,
     /// Maximum transaction ID seen in the WAL.
@@ -173,20 +195,38 @@ pub fn recover<D: BlockDevice>(wal: &mut WalManager<D>) -> Result<RecoveryResult
         max_txn_id = max_txn_id.max(TransactionId::new(below_watermark));
     }
 
-    // Collect uncommitted inserts
+    // Split the logged changes: committed ones to redo, uncommitted inserts
+    // to undo. Changes of aborted transactions need neither.
+    let mut committed_changes = Vec::new();
     let mut uncommitted_inserts = Vec::new();
-
-    for (_, record) in &analysis.records {
-        if let WalRecord::Insert {
-            txn_id,
-            relation_name,
-            tuple_data,
-        } = record
-            && active_txns.contains(txn_id)
-        {
+    for (lsn, record) in analysis.records {
+        let (txn_id, relation_name, present, tuple_data) = match record {
+            WalRecord::Insert {
+                txn_id,
+                relation_name,
+                tuple_data,
+            } => (txn_id, relation_name, true, tuple_data),
+            // A Delete's key is the whole tuple: every attribute is part of
+            // a relation's implicit key.
+            WalRecord::Delete {
+                txn_id,
+                relation_name,
+                key_values,
+            } => (txn_id, relation_name, false, key_values),
+            _ => continue,
+        };
+        if analysis.committed.contains(&txn_id) {
+            committed_changes.push(CommittedChange {
+                lsn,
+                txn_id,
+                relation_name,
+                present,
+                tuple_data,
+            });
+        } else if present && active_txns.contains(&txn_id) {
             uncommitted_inserts.push(UncommittedInsert {
-                relation_name: relation_name.clone(),
-                tuple_data: tuple_data.clone(),
+                relation_name,
+                tuple_data,
             });
         }
     }
@@ -197,6 +237,7 @@ pub fn recover<D: BlockDevice>(wal: &mut WalManager<D>) -> Result<RecoveryResult
             committed.compact(analysis.committed_below);
             committed
         },
+        committed_changes,
         uncommitted_inserts,
         max_txn_id,
         crashed_txns: active_txns,
@@ -206,6 +247,40 @@ pub fn recover<D: BlockDevice>(wal: &mut WalManager<D>) -> Result<RecoveryResult
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recover_returns_only_committed_changes_in_log_order() {
+        let mut wal = WalManager::create_on(MemBlockDevice::new()).unwrap();
+        let [t1, t2, t3] = [1, 2, 3].map(TransactionId::new);
+        let insert = |txn_id, byte| WalRecord::Insert {
+            txn_id,
+            relation_name: "R".to_string(),
+            tuple_data: vec![byte],
+        };
+        for txn_id in [t1, t2, t3] {
+            wal.log(WalRecord::Begin { txn_id }).unwrap();
+        }
+        wal.log(insert(t1, 1)).unwrap();
+        wal.log(insert(t2, 2)).unwrap();
+        wal.log(insert(t3, 3)).unwrap();
+        wal.log(WalRecord::Delete {
+            txn_id: t1,
+            relation_name: "R".to_string(),
+            key_values: vec![1],
+        })
+        .unwrap();
+        wal.log(WalRecord::Commit { txn_id: t1 }).unwrap();
+        wal.log(WalRecord::Abort { txn_id: t2 }).unwrap();
+
+        let changes = recover(&mut wal).unwrap().committed_changes;
+        let seen: Vec<_> = changes
+            .iter()
+            .map(|c| (c.txn_id, c.present, c.tuple_data.clone()))
+            .collect();
+        assert_eq!(seen, [(t1, true, vec![1]), (t1, false, vec![1])]);
+        assert!(changes[0].lsn < changes[1].lsn);
+    }
+
     use relvar_storage_core::device::MemBlockDevice;
     use tempfile::NamedTempFile;
 

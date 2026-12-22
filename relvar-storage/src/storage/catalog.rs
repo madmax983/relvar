@@ -154,6 +154,11 @@ pub struct RelationMetadata {
     /// database. The engine maps it to a block device (a file in the
     /// database directory on a host), so the database can move.
     pub heap_file: String,
+    /// The log position at which the relation was created. Log records for
+    /// its name before this belong to a dropped relation of the same name,
+    /// so recovery does not redo them (ADR 0011).
+    #[serde(default)]
+    pub(crate) created_lsn: u64,
 }
 
 /// The system catalog storing metadata for all relations in the database.
@@ -453,6 +458,18 @@ impl Catalog {
         relation_type: RelationType,
         heap_file: String,
     ) -> Result<(), CatalogError> {
+        self.create_relation_at(name, relation_type, heap_file, 0)
+    }
+
+    /// [`create_relation`](Self::create_relation), recording the log
+    /// position the relation is created at.
+    pub(crate) fn create_relation_at(
+        &mut self,
+        name: String,
+        relation_type: RelationType,
+        heap_file: String,
+        created_lsn: u64,
+    ) -> Result<(), CatalogError> {
         if self.relations.contains_key(&name) {
             return Err(CatalogError::RelationExists(name));
         }
@@ -460,6 +477,7 @@ impl Catalog {
         let metadata = RelationMetadata {
             relation_type,
             heap_file,
+            created_lsn,
         };
 
         self.relations.insert(name, metadata);

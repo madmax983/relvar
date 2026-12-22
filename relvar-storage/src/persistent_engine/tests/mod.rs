@@ -13,6 +13,7 @@ mod lifecycle;
 mod lock;
 mod proscription6;
 mod recovery;
+mod redo;
 mod torn_pages;
 mod torture;
 mod transaction;
