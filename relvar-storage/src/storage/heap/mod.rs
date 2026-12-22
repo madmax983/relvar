@@ -39,16 +39,15 @@ use relvar_storage_core::page::frame_page_image;
 use relvar_storage_core::page_journal::JournaledDevice;
 use relvar_storage_core::slotted::{
     MAX_XMAX_SLOT_GROWTH, SlotEntry, SlottedError, SlottedPage, TupleId, USABLE_PAGE_SIZE_V1,
-    USABLE_PAGE_SIZE_V2, VERSIONED_PAGE_MAGIC, VersionedSlotEntry, decode_slotted_page,
-    decode_versioned_page_into, encode_versioned_header_into, is_versioned_page, slot_bytes,
-    xmax_slot_reserve,
+    USABLE_PAGE_SIZE_V2, V2_HEADER_SIZE, VERSIONED_PAGE_MAGIC, VersionedSlotEntry,
+    VersionedSlottedPage, decode_slotted_page, decode_versioned_page_into,
+    encode_versioned_header_into, is_versioned_page, slot_bytes, xmax_slot_reserve,
 };
 // Re-exported for the page-layout tests (child modules import via `::*`);
 // unused in the non-test build.
 #[cfg(test)]
 use relvar_storage_core::slotted::{
-    PAGE_FORMAT_VERSION, VersionedSlottedPage, decode_versioned_page, encode_slotted_page,
-    encode_versioned_page,
+    PAGE_FORMAT_VERSION, decode_versioned_page, encode_slotted_page, encode_versioned_page,
 };
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "std")]
@@ -266,6 +265,11 @@ pub struct HeapFile<D: BlockDevice = DefaultBlockDevice> {
     /// insertion. Pure optimization — not persisted, never affects
     /// correctness (see [`find_page_for_insertion`](Self::find_page_for_insertion)).
     insert_hint: PageId,
+    /// Every page but the hint page is known to have no room for a tuple of
+    /// at least this many bytes, so an insert that size need not probe them.
+    /// Pure optimization: [`usize::MAX`] (nothing known) whenever a slot is
+    /// freed.
+    full_for: usize,
     /// In-memory implicit-key index (tuple digest → version slots), built
     /// on first use. Not persisted; see [`key_index`].
     key_index: key_index::KeyIndexState,
@@ -377,6 +381,7 @@ impl<D: BlockDevice> HeapFile<D> {
             device,
             relation_type,
             insert_hint: 0,
+            full_for: usize::MAX,
             key_index: key_index::KeyIndexState::Unbuilt,
             key_index_capacity: key_index::DEFAULT_KEY_INDEX_CAPACITY,
         }
@@ -391,6 +396,7 @@ impl<D: BlockDevice> HeapFile<D> {
             device,
             relation_type,
             insert_hint: 0,
+            full_for: usize::MAX,
             key_index: key_index::KeyIndexState::Unbuilt,
             key_index_capacity: key_index::DEFAULT_KEY_INDEX_CAPACITY,
         }
@@ -470,7 +476,7 @@ impl<D: BlockDevice> HeapFile<D> {
         self.check_tuple_size_limit(tuple_data.len())?;
 
         // Find a page with enough space, or create a new one
-        self.find_page_for_insertion(|heap, page_id| {
+        self.find_page_for_insertion(tuple_data.len(), |heap, page_id| {
             heap.try_insert_into_page(page_id, &tuple_data).map(|_| ())
         })
     }
@@ -644,7 +650,15 @@ impl<D: BlockDevice> HeapFile<D> {
     /// still scanned on the second pass, so space freed by deletes or GC
     /// is reused exactly as before; only when every existing page is full
     /// is a fresh page allocated.
-    fn find_page_for_insertion<F, R>(&mut self, mut insert_fn: F) -> Result<R, HeapError>
+    ///
+    /// A search that found every page full is remembered with the length it
+    /// failed for ([`full_for`](Self::full_for)), so filling fresh pages one
+    /// after the other does not probe the whole heap once per page.
+    fn find_page_for_insertion<F, R>(
+        &mut self,
+        tuple_len: usize,
+        mut insert_fn: F,
+    ) -> Result<R, HeapError>
     where
         F: FnMut(&mut Self, PageId) -> Result<R, HeapError>,
     {
@@ -653,9 +667,11 @@ impl<D: BlockDevice> HeapFile<D> {
         let page_count = self.device.page_count();
         let start = self.insert_hint.min(page_count);
 
+        let hint_only = tuple_len >= self.full_for;
+
         // Pass 1: the hint page and everything after it.
         let mut page_id = start;
-        while page_id < page_count {
+        while page_id < page_count && !(hint_only && page_id > start) {
             match insert_fn(self, page_id) {
                 Ok(result) => {
                     self.insert_hint = page_id;
@@ -667,7 +683,7 @@ impl<D: BlockDevice> HeapFile<D> {
         }
         // Pass 2: earlier pages, which may hold space freed by deletes/GC.
         page_id = 0;
-        while page_id < start {
+        while page_id < start && !hint_only {
             match insert_fn(self, page_id) {
                 Ok(result) => {
                     self.insert_hint = page_id;
@@ -683,6 +699,7 @@ impl<D: BlockDevice> HeapFile<D> {
         // oversized, which was already rejected before the page search.
         let result = insert_fn(self, page_count)?;
         self.insert_hint = page_count;
+        self.full_for = self.full_for.min(tuple_len);
         Ok(result)
     }
 
@@ -1053,6 +1070,136 @@ impl<D: BlockDevice> HeapFile<D> {
         result
     }
 
+    /// Inserts several tuples as new versions, each created by the
+    /// transaction paired with it, writing each page once for all the tuples
+    /// that go into it. The versions' addresses are appended to `inserted`
+    /// in order.
+    ///
+    /// The first tuple for a page finds it as
+    /// [`insert_tuple_versioned`](Self::insert_tuple_versioned) does; the
+    /// tuples after it then fill the rest of that page.
+    ///
+    /// # Errors
+    ///
+    /// As [`insert_tuple_versioned`](Self::insert_tuple_versioned). The
+    /// tuples whose addresses are in `inserted` have then been inserted, the
+    /// others have not.
+    pub(crate) fn insert_tuples_versioned(
+        &mut self,
+        tuples: &[(&Tuple, crate::wal::TransactionId)],
+        version_pool: &mut VersionPool,
+        inserted: &mut Vec<TupleId>,
+    ) -> Result<(), HeapError> {
+        let mut rest = tuples;
+        while let Some(((tuple, txn_id), tail)) = rest.split_first() {
+            let tuple_id = self.insert_tuple_versioned(tuple, *txn_id, version_pool)?;
+            inserted.push(tuple_id);
+            let filled =
+                self.fill_page_versioned(tuple_id.page_id, tail, version_pool, inserted)?;
+            rest = &tail[filled..];
+        }
+        Ok(())
+    }
+
+    /// Inserts as many of `tuples`, in order, as surely fit into the
+    /// versioned page `page_id`, with one page write. Returns how many.
+    ///
+    /// "Surely" by an upper bound on the slot directory's encoded size: a
+    /// tuple that only just fits may be left to the caller, and stopping
+    /// early (also when the version pool runs out) is not an error.
+    fn fill_page_versioned(
+        &mut self,
+        page_id: PageId,
+        tuples: &[(&Tuple, crate::wal::TransactionId)],
+        version_pool: &mut VersionPool,
+        inserted: &mut Vec<TupleId>,
+    ) -> Result<usize, HeapError> {
+        /// Growth of the directory's two slot counters, and of an existing
+        /// offset, beyond what the size computation below sees.
+        const DIRECTORY_SLACK: usize = 8;
+
+        if tuples.is_empty() {
+            return Ok(0);
+        }
+        let size_of = |value: &VersionedSlottedPage| {
+            postcard::experimental::serialized_size(value)
+                .map_err(|e| HeapError::Serialization(e.to_string()))
+        };
+        let page = self.load_page(page_id)?;
+        let mut directory = VersionedSlottedPage {
+            magic: VERSIONED_PAGE_MAGIC,
+            slot_count: 0,
+            slots: Vec::new(),
+        };
+        let header = decode_versioned_page_into(page.data(), &mut directory.slots)?;
+        directory.magic = header.magic;
+        directory.slot_count = header.slot_count;
+        let mut used = V2_HEADER_SIZE + size_of(&directory)? + DIRECTORY_SLACK;
+        for slot in directory.slots.iter().flatten() {
+            used += slot.length as usize + xmax_slot_reserve(slot.xmax);
+        }
+
+        let mut placed: Vec<(usize, &Tuple)> = Vec::new();
+        let mut handles = Vec::new();
+        for (tuple, txn_id) in tuples {
+            let length = postcard::experimental::serialized_size(tuple)
+                .map_err(|e| HeapError::Serialization(e.to_string()))?;
+            let entry = Some(VersionedSlotEntry {
+                // The widest offset; the repack assigns the real one.
+                offset: USABLE_PAGE_SIZE_V2 as u32,
+                length: length as u32,
+                xmin: *txn_id,
+                xmax: None,
+                prev_version: None,
+            });
+            let entry_len = postcard::experimental::serialized_size(&entry)
+                .map_err(|e| HeapError::Serialization(e.to_string()))?;
+            used += length + entry_len + MAX_XMAX_SLOT_GROWTH;
+            if used > USABLE_PAGE_SIZE_V2 {
+                break;
+            }
+            let Ok(handle) = version_pool.claim(*txn_id) else {
+                break;
+            };
+            handles.push(handle);
+            let slot = Self::find_or_allocate_slot(&mut directory.slots, &mut directory.slot_count)
+                as usize;
+            directory.slots[slot] = entry;
+            placed.push((slot, tuple));
+        }
+        if placed.is_empty() {
+            return Ok(0);
+        }
+
+        let written = version_pool
+            .acquire_buffer()
+            .map_err(HeapError::from)
+            .and_then(|mut buffer| {
+                buffer.page.magic = directory.magic;
+                buffer.page.slot_count = directory.slot_count;
+                buffer.page.slots.clear();
+                buffer.page.slots.append(&mut directory.slots);
+                Self::emit_versioned_page(&mut buffer, page.data(), &placed)?;
+                self.write_page_bytes(page_id, &buffer.page_image)
+            });
+        if let Err(error) = written {
+            for handle in handles {
+                version_pool.release(handle);
+            }
+            self.invalidate_key_index();
+            return Err(error);
+        }
+        for (slot, tuple) in &placed {
+            let tuple_id = TupleId {
+                page_id,
+                slot: *slot as u32,
+            };
+            self.key_index_note_insert(tuple, tuple_id);
+            inserted.push(tuple_id);
+        }
+        Ok(placed.len())
+    }
+
     /// Keeps the implicit-key index in step with an insert's outcome: a
     /// new slot is indexed; a failure that may have reached the device
     /// (anything but pool exhaustion, which fails before any write)
@@ -1082,7 +1229,7 @@ impl<D: BlockDevice> HeapFile<D> {
 
         // Find a page with enough space, or create a new one.
         // The tuple is serialized directly into the page image inside.
-        self.find_page_for_insertion(|heap, page_id| {
+        self.find_page_for_insertion(tuple_len, |heap, page_id| {
             heap.try_insert_into_page_versioned(
                 page_id,
                 tuple,
@@ -1201,16 +1348,10 @@ impl<D: BlockDevice> HeapFile<D> {
         // Repack, verify space, and emit the page image into the pooled
         // buffer: existing bytes are copied from the source page, the new
         // tuple is serialized in place.
-        Self::emit_versioned_page(
-            buffer,
-            page.data(),
-            Some((tuple, tuple_len, slot_number as usize)),
-        )?;
+        Self::emit_versioned_page(buffer, page.data(), &[(slot_number as usize, tuple)])?;
 
-        // Write the page image to the device without flushing: the engine's
-        // commit protocol flushes heap files before the commit record
-        // becomes durable (WAL-before-data), so a per-insert fsync would
-        // buy nothing but latency. See `write_page_bytes`.
+        // Not flushed: the log makes the change durable (ADR 0011). See
+        // `write_page_bytes`.
         self.write_page_bytes(page_id, &buffer.page_image)?;
 
         Ok(slot_number)
@@ -1220,8 +1361,9 @@ impl<D: BlockDevice> HeapFile<D> {
     /// allocating.
     ///
     /// `source` is the previous page payload; live tuple bytes are copied
-    /// from it using their current slot offsets. `new_tuple`, when present,
-    /// is `(tuple, serialized_len, slot_index)`: the tuple is serialized
+    /// from it using their current slot offsets. `new_tuples` are
+    /// `(slot index, tuple)` pairs in increasing slot order, whose slots
+    /// already hold their serialized lengths: each tuple is serialized
     /// directly into its final image position instead of a temporary vector.
     ///
     /// Steps (mirroring the previous allocating implementation):
@@ -1238,7 +1380,7 @@ impl<D: BlockDevice> HeapFile<D> {
     fn emit_versioned_page(
         buffer: &mut crate::mvcc::PageWorkingSet,
         source: &[u8],
-        new_tuple: Option<(&Tuple, usize, usize)>,
+        new_tuples: &[(usize, &Tuple)],
     ) -> Result<(), HeapError> {
         // Size the image first: tuples are placed at absolute offsets below.
         // Capacity was reserved at pool construction, so this never allocates.
@@ -1248,6 +1390,7 @@ impl<D: BlockDevice> HeapFile<D> {
         let mut current_offset = USABLE_PAGE_SIZE_V2;
         // Disjoint field borrows: slots are read/mutated while the image is written.
         let (slots, image) = (&mut buffer.page.slots, &mut buffer.page_image);
+        let mut new_tuples = new_tuples.iter().rev().peekable();
         for (index, slot_option) in slots.iter_mut().enumerate().rev() {
             let Some(slot) = slot_option else {
                 continue;
@@ -1261,12 +1404,11 @@ impl<D: BlockDevice> HeapFile<D> {
             slot.offset = offset as u32;
 
             let dest = &mut image[offset..offset + length];
-            // The new tuple is serialized directly into its final image
+            // A new tuple is serialized directly into its final image
             // position; every other version's bytes are copied from the
             // source page at their old offsets.
-            match new_tuple {
-                Some((tuple, expected_len, slot_index)) if slot_index == index => {
-                    debug_assert_eq!(expected_len, length);
+            match new_tuples.next_if(|(slot_index, _)| *slot_index == index) {
+                Some((_, tuple)) => {
                     let written = postcard::to_slice(tuple, dest)
                         .map_err(|e| HeapError::Serialization(e.to_string()))?;
                     if written.len() != length {
@@ -1276,7 +1418,7 @@ impl<D: BlockDevice> HeapFile<D> {
                         )));
                     }
                 }
-                _ => {
+                None => {
                     let src = slot_bytes(source, old_offset, length as u32)?;
                     dest.copy_from_slice(src);
                 }
@@ -1335,11 +1477,10 @@ impl<D: BlockDevice> HeapFile<D> {
     /// # Durability contract
     ///
     /// The caller takes responsibility for durability. The engine's
-    /// in-transaction mutation paths use this and flush once per commit:
-    /// the durable-commit protocol flushes WAL records before heap pages
-    /// and heap files before the commit record becomes durable, so a
-    /// per-write fsync would buy nothing but latency. Standalone users
-    /// must call [`sync`](Self::sync) themselves, or use
+    /// in-transaction mutation paths use this: a commit makes only the log
+    /// durable, recovery redoes the heap changes from it, and the heaps are
+    /// flushed by the checkpoint that truncates the log (ADR 0011).
+    /// Standalone users must call [`sync`](Self::sync) themselves, or use
     /// [`store_page_bytes`](Self::store_page_bytes).
     fn write_page_bytes(&mut self, page_id: PageId, data: &[u8]) -> Result<(), HeapError> {
         let image = frame_page_image(data)?;
@@ -1353,7 +1494,7 @@ impl<D: BlockDevice> HeapFile<D> {
     ///
     /// For standalone (non-transactional) page writes. The engine's
     /// in-transaction mutation paths use [`write_page_bytes`](Self::write_page_bytes)
-    /// and rely on the commit protocol's heap flush instead.
+    /// and rely on the log and the next checkpoint instead.
     fn store_page_bytes(&mut self, page_id: PageId, data: &[u8]) -> Result<(), HeapError> {
         self.write_page_bytes(page_id, data)?;
         self.device.flush().map_err(device_error)?;
@@ -1472,11 +1613,11 @@ impl<D: BlockDevice> HeapFile<D> {
 
         // Re-emit the page with the old version marked: all tuple bytes are
         // copied from the source page, no new tuple, no allocation.
-        Self::emit_versioned_page(&mut buffer, page.data(), None)?;
+        Self::emit_versioned_page(&mut buffer, page.data(), &[])?;
         self.store_page_bytes(old_tuple_id.page_id, &buffer.page_image)?;
 
         // Step 2: Insert new version (reuses the checked-out buffer).
-        let insert_result = self.find_page_for_insertion(|heap, page_id| {
+        let insert_result = self.find_page_for_insertion(tuple_len, |heap, page_id| {
             heap.try_insert_into_page_versioned(
                 page_id,
                 new_tuple,
@@ -1534,8 +1675,7 @@ impl<D: BlockDevice> HeapFile<D> {
     /// Returns the slot's previous `xmax`, so a caller can restore it.
     /// All tuple bytes are copied from the source page (no allocation).
     /// With `flush`, the page is flushed to stable storage; without it the
-    /// caller owns durability (the engine's commit protocol flushes heap
-    /// files before the commit record becomes durable).
+    /// caller owns durability (the engine redoes the change from its log).
     ///
     /// The page's xmax reserve (see `emit_versioned_page`) guarantees the
     /// re-emit fits for any id, so a page the insert path wrote never fails
@@ -1561,7 +1701,7 @@ impl<D: BlockDevice> HeapFile<D> {
             .and_then(|s| s.as_mut())
             .ok_or(HeapError::TupleNotFound)?;
         let previous = core::mem::replace(&mut slot.xmax, xmax);
-        Self::emit_versioned_page(buffer, page.data(), None)?;
+        Self::emit_versioned_page(buffer, page.data(), &[])?;
         if flush {
             self.store_page_bytes(tuple_id.page_id, &buffer.page_image)?;
         } else {
@@ -1575,9 +1715,9 @@ impl<D: BlockDevice> HeapFile<D> {
     ///
     /// Like [`delete_tuple_versioned`](Self::delete_tuple_versioned), one
     /// version record is claimed before the page is touched (exhaustion
-    /// fails typed with nothing mutated), but the page is not flushed: the
-    /// commit protocol flushes heap files before the commit record becomes
-    /// durable, and an uncommitted mark is undone by recovery.
+    /// fails typed with nothing mutated), but the page is not flushed:
+    /// recovery redoes a committed mark from the log and undoes an
+    /// uncommitted one.
     ///
     /// Returns the version's previous `xmax` (an aborted or crashed
     /// deleter's id, or `None`) so a failed statement can restore it with
@@ -1684,7 +1824,7 @@ impl<D: BlockDevice> HeapFile<D> {
                     }
                 }
                 if page_changed > 0 {
-                    let written = Self::emit_versioned_page(&mut buffer, page.data(), None)
+                    let written = Self::emit_versioned_page(&mut buffer, page.data(), &[])
                         .and_then(|()| self.write_page_bytes(page_id, &buffer.page_image));
                     if let Err(error) = written {
                         self.invalidate_key_index();
@@ -1888,7 +2028,7 @@ impl<D: BlockDevice> HeapFile<D> {
 
         // Write page back if modified
         if page_modified {
-            let written = Self::emit_versioned_page(buffer, page.data(), None)
+            let written = Self::emit_versioned_page(buffer, page.data(), &[])
                 .and_then(|()| self.write_page_bytes(page_id, &buffer.page_image));
             if let Err(error) = written {
                 self.invalidate_key_index();

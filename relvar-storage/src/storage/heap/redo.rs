@@ -19,6 +19,10 @@ use relvar_core::values::Tuple;
 use relvar_storage_core::device::BlockDevice;
 use relvar_storage_core::slotted::TupleId;
 
+/// How many missing tuples redo inserts, and holds version records for, at a
+/// time.
+const REDO_BATCH: usize = 256;
+
 /// Whether a relation contains a tuple, and who made it so last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Outcome {
@@ -57,8 +61,9 @@ impl<D: BlockDevice> HeapFile<D> {
     ///
     /// A version is live when its creator committed and no committed
     /// transaction deleted it. Recovery-only: no transaction may be live.
-    /// Costs one heap scan plus one page write per missing change; nothing is
-    /// flushed, because the log still holds every change.
+    /// Costs one heap scan, one page write per missing deletion and a few
+    /// page writes per page of missing tuples; nothing is flushed, because the
+    /// log still holds every change.
     ///
     /// # Errors
     ///
@@ -82,6 +87,7 @@ impl<D: BlockDevice> HeapFile<D> {
         })?;
 
         let mut changed = 0;
+        let mut missing: Vec<(&Tuple, TransactionId)> = Vec::new();
         for ((tuple, outcome), versions) in changes.outcomes.iter().zip(live) {
             let keep = usize::from(outcome.present);
             // Two versions can look live when the page with the older one
@@ -90,13 +96,24 @@ impl<D: BlockDevice> HeapFile<D> {
                 self.mark_version_deleted(*tuple_id, outcome.txn_id, version_pool)?;
                 changed += 1;
             }
-            if outcome.present && versions.is_empty() {
-                self.insert_tuple_versioned(tuple, outcome.txn_id, version_pool)?;
-                changed += 1;
-            }
             // The change is committed: its version record is free again.
             version_pool.release_for_txn(outcome.txn_id);
+            if outcome.present && versions.is_empty() {
+                missing.push((tuple, outcome.txn_id));
+            }
         }
+        // As many at once as the pool has records for.
+        let batch = REDO_BATCH
+            .min(version_pool.version_capacity())
+            .min(version_pool.max_claimant_txns())
+            .max(1);
+        for tuples in missing.chunks(batch) {
+            self.insert_tuples_versioned(tuples, version_pool, &mut Vec::new())?;
+            for (_, txn_id) in tuples {
+                version_pool.release_for_txn(*txn_id);
+            }
+        }
+        changed += missing.len();
         Ok(changed)
     }
 }

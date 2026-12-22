@@ -7,6 +7,7 @@
 //!
 //! It abstracts the physical storage details from the transaction management layer.
 
+use crate::mvcc::visibility::is_visible;
 use crate::mvcc::{DEFAULT_VERSION_POOL_CAPACITY, TransactionSnapshot, TxnPool, VersionPool};
 use crate::provider::{CATALOG_DEVICE, DefaultProvider, DeviceProvider, heap_journal_device};
 use crate::storage::heap::HeadingCache;
@@ -17,6 +18,7 @@ use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use relvar_core::collections::HashSet;
 use relvar_core::constraints::ConstraintCatalog;
 use relvar_core::storage_engine::{RelationMetadata, StorageError};
 use relvar_core::types::RelationType;
@@ -32,7 +34,7 @@ pub(crate) type HeapDevice<P> =
 /// A tuple version visible to some snapshot, with its internal address.
 ///
 /// Storage-internal (TTM Proscription 6): produced and consumed only by
-/// the engine's transactional `store_relation` diff.
+/// the engine's transactional `store_relation` and `apply_changes`.
 #[derive(Debug)]
 pub(crate) struct VisibleVersion {
     /// Internal address of the version.
@@ -415,25 +417,28 @@ impl<P: DeviceProvider> StorageManager<P> {
         Ok(())
     }
 
-    /// Inserts a tuple version and returns its internal address.
+    /// Inserts a version of each of `tuples` and appends their internal
+    /// addresses to `inserted`, in order; on an error, those of the tuples
+    /// inserted before it.
     ///
-    /// The address is used by the engine's transactional `store_relation`
-    /// to compensate a failed statement; it never leaves the storage layer
-    /// (TTM Proscription 6).
-    pub(crate) fn insert_version(
+    /// The addresses are used by the engine to compensate a failed
+    /// statement; they never leave the storage layer (TTM Proscription 6).
+    pub(crate) fn insert_versions(
         &mut self,
         name: &str,
-        tuple: &Tuple,
+        tuples: &[&Tuple],
         txn_id: TransactionId,
-    ) -> Result<TupleId, StorageError> {
+        inserted: &mut Vec<TupleId>,
+    ) -> Result<(), StorageError> {
         let heap_file = Self::get_or_open_heap_file(
             &mut self.provider,
             &self.catalog,
             &mut self.heap_files,
             name,
         )?;
+        let tuples: Vec<(&Tuple, TransactionId)> = tuples.iter().map(|t| (*t, txn_id)).collect();
         heap_file
-            .insert_tuple_versioned(tuple, txn_id, &mut self.version_pool)
+            .insert_tuples_versioned(&tuples, &mut self.version_pool, inserted)
             .map_err(Self::convert_heap_error)
     }
 
@@ -532,6 +537,64 @@ impl<P: DeviceProvider> StorageManager<P> {
         Ok(versions)
     }
 
+    /// [`visible_versions`](Self::visible_versions), limited to the versions
+    /// holding one of `tuples` (which must be distinct).
+    ///
+    /// Each tuple is found through the heap's implicit-key index. When that
+    /// would cost more than one scan of the heap, the heap is scanned.
+    pub(crate) fn visible_versions_of(
+        &mut self,
+        name: &str,
+        tuples: &[&Tuple],
+        snapshot: &TransactionSnapshot,
+        pool: &TxnPool,
+        committed_txns: &crate::mvcc::CommittedTxns,
+    ) -> Result<Vec<VisibleVersion>, StorageError> {
+        let heap_file = Self::get_or_open_heap_file(
+            &mut self.provider,
+            &self.catalog,
+            &mut self.heap_files,
+            name,
+        )?;
+        let mut versions = Vec::new();
+        if heap_file.prefers_scan(tuples.len()) {
+            let wanted: HashSet<&Tuple> = tuples.iter().copied().collect();
+            heap_file
+                .for_each_visible_version(
+                    snapshot,
+                    pool,
+                    &mut self.version_pool,
+                    committed_txns,
+                    &mut |tuple_id, xmax, tuple| {
+                        if wanted.contains(&tuple) {
+                            versions.push(VisibleVersion {
+                                tuple_id,
+                                xmax,
+                                tuple,
+                            });
+                        }
+                    },
+                )
+                .map_err(Self::convert_heap_error)?;
+            return Ok(versions);
+        }
+        for &tuple in tuples {
+            let slots = heap_file
+                .version_slots_of(tuple, &mut self.version_pool)
+                .map_err(Self::convert_heap_error)?;
+            for (tuple_id, version) in slots {
+                if is_visible(&version, snapshot, pool, committed_txns) {
+                    versions.push(VisibleVersion {
+                        tuple_id,
+                        xmax: version.xmax,
+                        tuple: tuple.clone(),
+                    });
+                }
+            }
+        }
+        Ok(versions)
+    }
+
     /// Marks the version at `tuple_id` deleted by `txn_id` (sets `xmax`).
     ///
     /// Returns the previous `xmax` so a failed statement can restore it
@@ -613,12 +676,14 @@ impl<P: DeviceProvider> StorageManager<P> {
         Ok(changed)
     }
 
-    /// Whether relation `name` holds so many changed pages in memory that
-    /// the next change should be preceded by [`write_back`](Self::write_back).
-    pub(crate) fn is_write_back_due(&self, name: &str) -> bool {
-        self.heap_files
-            .get(name)
-            .is_some_and(|heap| heap.dirty_pages() >= self.write_back_threshold)
+    /// Whether relation `name` holds so many changed pages in memory that a
+    /// change to `pages` more should be preceded by
+    /// [`write_back`](Self::write_back).
+    pub(crate) fn is_write_back_due(&self, name: &str, pages: usize) -> bool {
+        self.heap_files.get(name).is_some_and(|heap| {
+            let dirty = heap.dirty_pages();
+            dirty > 0 && dirty + pages > self.write_back_threshold
+        })
     }
 
     /// Hands relation `name`'s changed pages to its device. The caller must

@@ -1,4 +1,5 @@
 mod assertions;
+mod change_check;
 pub(crate) mod common;
 mod constraint_persistence;
 mod data;

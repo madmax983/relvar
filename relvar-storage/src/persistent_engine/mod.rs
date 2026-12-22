@@ -7,6 +7,7 @@ use crate::mvcc::{
 };
 use crate::provider::{DefaultProvider, DeviceProvider, WAL_DEVICE};
 use crate::storage::StorageManager;
+use crate::storage::manager::VisibleVersion;
 use crate::sync::RwLock;
 use crate::wal::{TransactionId, WalManager, WalRecord, recover};
 use alloc::format;
@@ -22,6 +23,14 @@ use std::path::Path;
 
 #[cfg(feature = "std")]
 pub(crate) mod lock;
+
+/// How many tuples a statement logs and inserts at a time. The tuples of one
+/// batch that go to the same heap page cost one page write together.
+const INSERT_BATCH: usize = 256;
+
+/// Recovery that redoes at least this many tuple changes ends with a
+/// checkpoint. Fewer take about as long as the checkpoint would.
+const REDO_CHECKPOINT_CHANGES: usize = 1000;
 
 mod auto_checkpoint;
 pub use auto_checkpoint::{AutoCheckpoint, DEFAULT_AUTO_CHECKPOINT_WAL_BYTES};
@@ -334,11 +343,19 @@ impl<P: DeviceProvider> PersistentEngine<P> {
         // Then redo what committed transactions changed since the last
         // checkpoint. The result stays in memory: the log still holds every
         // change, so a crash before the next checkpoint redoes them again.
-        engine
+        let redone = engine
             .storage_manager
             .write()
             .map_err(|_| StorageError::Other("StorageManager lock poisoned".to_string()))?
             .redo_committed_changes(recovery_result.committed_changes, &engine.committed_txns)?;
+        // The next open would do the same work again: when it was a lot, a
+        // checkpoint now saves it that. Its failure is no reason to refuse
+        // the database, which has been recovered.
+        if redone >= REDO_CHECKPOINT_CHANGES
+            && let Err(error) = engine.checkpoint()
+        {
+            engine.auto_checkpoint_error = Some(error);
+        }
 
         Ok(engine)
     }
@@ -539,7 +556,7 @@ impl<P: DeviceProvider> PersistentEngine<P> {
     }
 
     /// Takes the error of the last automatic checkpoint that failed, if
-    /// any.
+    /// any. The checkpoint that ends a long recovery counts as one.
     ///
     /// An automatic checkpoint runs after its transaction has ended, so
     /// its failure is not the transaction's: the commit or rollback still
@@ -822,6 +839,24 @@ impl<P: DeviceProvider> StorageEngine for PersistentEngine<P> {
         }
         let (txn_id, auto_commit) = self.ensure_transaction()?;
         let result = self.store_relation_in_txn(name, relation, txn_id);
+        self.finish_auto_commit(txn_id, auto_commit, result)
+    }
+
+    fn apply_changes(
+        &mut self,
+        name: &str,
+        removed: &Relation,
+        added: &Relation,
+    ) -> Result<(), StorageError> {
+        // Fail before beginning an autocommit transaction (no WAL traffic).
+        let heading = self.get_relation_metadata(name)?.relation_type;
+        if removed.relation_type() != &heading || added.relation_type() != &heading {
+            return Err(StorageError::Other(format!(
+                "Relation type mismatch for {name}"
+            )));
+        }
+        let (txn_id, auto_commit) = self.ensure_transaction()?;
+        let result = self.apply_changes_in_txn(name, removed, added, txn_id);
         self.finish_auto_commit(txn_id, auto_commit, result)
     }
 
@@ -1335,7 +1370,8 @@ impl<P: DeviceProvider> PersistentEngine<P> {
             .visible_versions(name, &snapshot, &self.txn_pool, &self.committed_txns)?;
 
         // Diff: visible versions to delete, new tuples to insert.
-        let mut kept: HashSet<&Tuple> = HashSet::new();
+        let mut kept: relvar_core::collections::HashSet<&Tuple> =
+            relvar_core::collections::HashSet::with_capacity(visible.len());
         let mut to_delete = Vec::new();
         for version in &visible {
             if relation.contains(&version.tuple) {
@@ -1345,14 +1381,61 @@ impl<P: DeviceProvider> PersistentEngine<P> {
             }
         }
         let candidates: Vec<&Tuple> = relation.tuples().filter(|t| !kept.contains(t)).collect();
+        self.write_diff(name, txn_id, &snapshot, &to_delete, &candidates)
+    }
 
+    /// Changes the value `txn_id` sees of relvar `name` by deleting the
+    /// tuples of `removed` and inserting those of `added`.
+    ///
+    /// Same result, conflicts and log records as
+    /// [`store_relation_in_txn`](Self::store_relation_in_txn) with the
+    /// changed value, found through the implicit-key index instead of a
+    /// scan when the change is small (ADR 0012).
+    pub(crate) fn apply_changes_in_txn(
+        &mut self,
+        name: &str,
+        removed: &Relation,
+        added: &Relation,
+        txn_id: TransactionId,
+    ) -> Result<(), StorageError> {
+        let snapshot = self.snapshot_for_txn(txn_id)?;
+        // A tuple in both parts ends up present: it is not deleted.
+        let to_find: Vec<&Tuple> = removed.tuples().filter(|t| !added.contains(t)).collect();
+        let versions = self
+            .storage_manager
+            .write()
+            .map_err(|_| StorageError::Other("StorageManager lock poisoned".to_string()))?
+            .visible_versions_of(
+                name,
+                &to_find,
+                &snapshot,
+                &self.txn_pool,
+                &self.committed_txns,
+            )?;
+        let to_delete: Vec<&VisibleVersion> = versions.iter().collect();
+        let candidates: Vec<&Tuple> = added.tuples().collect();
+        self.write_diff(name, txn_id, &snapshot, &to_delete, &candidates)
+    }
+
+    /// Deletes the versions `to_delete` and inserts the tuples of
+    /// `candidates` that `txn_id` does not see yet, as one statement: every
+    /// conflict is found before anything changes, and a failure half way is
+    /// compensated.
+    fn write_diff(
+        &mut self,
+        name: &str,
+        txn_id: TransactionId,
+        snapshot: &crate::mvcc::TransactionSnapshot,
+        to_delete: &[&VisibleVersion],
+        candidates: &[&Tuple],
+    ) -> Result<(), StorageError> {
         // Write-conflict check before anything is mutated: one xmax slot
         // records one deleter, and a deleter that is live or committed
         // (necessarily after our snapshot, since we still see the
         // version) must not be overwritten. A deleter that is neither
         // live nor committed has aborted or crashed: its mark is void and may
         // be replaced.
-        for version in &to_delete {
+        for version in to_delete {
             if let Some(deleter) = version.xmax
                 && deleter != txn_id
                 && (self.txn_pool.is_live(deleter) || self.committed_txns.contains(&deleter))
@@ -1365,12 +1448,10 @@ impl<P: DeviceProvider> PersistentEngine<P> {
         }
 
         // Implicit-key check for every tuple to insert, also before
-        // anything is mutated. A candidate is never visible (visible
-        // tuples are `kept`), so the probe only tells a fresh tuple from a
-        // concurrently created one.
+        // anything is mutated.
         let mut to_insert = Vec::with_capacity(candidates.len());
-        for tuple in candidates {
-            match self.probe_implicit_key(name, tuple, &snapshot)? {
+        for &tuple in candidates {
+            match self.probe_implicit_key(name, tuple, snapshot)? {
                 KeyProbe::Absent => to_insert.push(tuple),
                 KeyProbe::Visible => {}
                 KeyProbe::Conflict => return Err(Self::implicit_key_conflict(name)),
@@ -1378,15 +1459,15 @@ impl<P: DeviceProvider> PersistentEngine<P> {
         }
 
         let mut applied = AppliedChanges::default();
-        let result = self.apply_relation_diff(name, txn_id, &to_delete, &to_insert, &mut applied);
+        let result = self.apply_relation_diff(name, txn_id, to_delete, &to_insert, &mut applied);
         if let Err(error) = result {
-            let undone = self.compensate(name, txn_id, &to_delete, &to_insert, &applied);
+            let undone = self.compensate(name, txn_id, to_delete, &to_insert, &applied);
             if let Err(undo_error) = undone {
                 // The statement's partial effects could not be removed:
                 // committing would publish them, so the transaction ends.
                 let _ = self.abort_txn(txn_id);
                 return Err(StorageError::Other(format!(
-                    "store_relation failed ({error}) and undoing its partial changes \
+                    "writing the change failed ({error}) and undoing its partial changes \
                      failed ({undo_error}); the transaction was rolled back"
                 )));
             }
@@ -1396,13 +1477,13 @@ impl<P: DeviceProvider> PersistentEngine<P> {
         self.note_write(txn_id, name)
     }
 
-    /// Logs and applies a `store_relation` diff, recording every applied
+    /// Logs and applies a statement's diff, recording every applied
     /// heap change in `applied` so a failure can be compensated.
     fn apply_relation_diff(
         &mut self,
         name: &str,
         txn_id: TransactionId,
-        to_delete: &[&crate::storage::manager::VisibleVersion],
+        to_delete: &[&VisibleVersion],
         to_insert: &[&Tuple],
         applied: &mut AppliedChanges,
     ) -> Result<(), StorageError> {
@@ -1415,18 +1496,19 @@ impl<P: DeviceProvider> PersistentEngine<P> {
             let record = delete_record(name, txn_id, &version.tuple)?;
             log_change(&mut self.wal, &mut self.logged_txns, txn_id, record)?;
             applied.logged_deletes += 1;
-            make_room(&mut self.wal, &mut manager, name)?;
+            make_room(&mut self.wal, &mut manager, name, 1)?;
             let previous = manager.mark_deleted(name, version.tuple_id, txn_id)?;
             applied.deleted.push((version.tuple_id, previous));
         }
 
-        for tuple in to_insert {
-            let record = insert_record(name, txn_id, tuple)?;
-            log_change(&mut self.wal, &mut self.logged_txns, txn_id, record)?;
-            applied.logged_inserts += 1;
-            make_room(&mut self.wal, &mut manager, name)?;
-            let tuple_id = manager.insert_version(name, tuple, txn_id)?;
-            applied.inserted.push(tuple_id);
+        for tuples in to_insert.chunks(INSERT_BATCH) {
+            for tuple in tuples {
+                let record = insert_record(name, txn_id, tuple)?;
+                log_change(&mut self.wal, &mut self.logged_txns, txn_id, record)?;
+                applied.logged_inserts += 1;
+            }
+            make_room(&mut self.wal, &mut manager, name, tuples.len())?;
+            manager.insert_versions(name, tuples, txn_id, &mut applied.inserted)?;
         }
         Ok(())
     }
@@ -1444,7 +1526,7 @@ impl<P: DeviceProvider> PersistentEngine<P> {
         &mut self,
         name: &str,
         txn_id: TransactionId,
-        to_delete: &[&crate::storage::manager::VisibleVersion],
+        to_delete: &[&VisibleVersion],
         to_insert: &[&Tuple],
         applied: &AppliedChanges,
     ) -> Result<(), StorageError> {
@@ -1530,8 +1612,8 @@ impl<P: DeviceProvider> PersistentEngine<P> {
             .storage_manager
             .write()
             .map_err(|_| StorageError::Other("StorageManager lock poisoned".to_string()))?;
-        let inserted = make_room(&mut self.wal, &mut manager, name)
-            .and_then(|()| manager.insert_version(name, &tuple, txn_id));
+        let inserted = make_room(&mut self.wal, &mut manager, name, 1)
+            .and_then(|()| manager.insert_versions(name, &[&tuple], txn_id, &mut Vec::new()));
         drop(manager);
         if let Err(error) = inserted {
             // The log says the tuple was inserted, and the transaction may
@@ -1670,8 +1752,9 @@ fn log_change<D: BlockDevice>(
     Ok(())
 }
 
-/// Before a change to relation `name`: if its heap holds too many changed
-/// pages, makes the log durable and hands them to the device.
+/// Before a change to at most `pages` pages of relation `name`: if its heap
+/// would then hold too many changed pages, makes the log durable and hands
+/// the ones it holds now to the device.
 ///
 /// This is where WAL-before-data is kept outside a checkpoint: with room
 /// made here, the page journal never writes pages back on its own.
@@ -1679,8 +1762,9 @@ fn make_room<P: DeviceProvider>(
     wal: &mut WalManager<P::Device>,
     manager: &mut StorageManager<P>,
     name: &str,
+    pages: usize,
 ) -> Result<(), StorageError> {
-    if !manager.is_write_back_due(name) {
+    if !manager.is_write_back_due(name, pages) {
         return Ok(());
     }
     wal.flush()

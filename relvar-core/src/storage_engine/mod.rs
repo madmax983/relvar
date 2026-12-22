@@ -12,7 +12,7 @@
 use crate::constraints::ConstraintCatalog;
 use crate::types::RelationType;
 use crate::values::{Relation, Tuple};
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use thiserror::Error;
 
@@ -246,6 +246,38 @@ pub trait StorageEngine: Send + Sync {
     /// Returns `StorageError::RelationNotFound` if the relation doesn't exist.
     fn store_relation(&mut self, name: &str, relation: &Relation) -> Result<(), StorageError>;
 
+    /// Change a relation's value by removing the tuples of `removed` and
+    /// then adding those of `added`.
+    ///
+    /// The result is the same as storing the changed value with
+    /// [`store_relation`](Self::store_relation), as one atomic change, but
+    /// an engine can do it at the cost of the change instead of the
+    /// relation. Removing a tuple the relation does not have, or adding one
+    /// it has, does nothing.
+    ///
+    /// The default implementation loads the relation and stores the changed
+    /// value.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StorageError::RelationNotFound` if the relation doesn't
+    /// exist, or an error if `removed` or `added` has another heading. The
+    /// relation is then unchanged.
+    fn apply_changes(
+        &mut self,
+        name: &str,
+        removed: &Relation,
+        added: &Relation,
+    ) -> Result<(), StorageError> {
+        let changed = self
+            .load_relation(name)?
+            .difference_into(removed)
+            .map_err(|e| StorageError::Relation(e.to_string()))?
+            .union_into(added)
+            .map_err(|e| StorageError::Relation(e.to_string()))?;
+        self.store_relation(name, &changed)
+    }
+
     /// Insert a single tuple.
     ///
     /// # Errors
@@ -363,5 +395,95 @@ pub trait StorageEngine: Send + Sync {
     /// does not persist them). The default implementation returns `None`.
     fn load_constraints(&self) -> Option<ConstraintCatalog> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tuple;
+    use crate::types::{ScalarType, TupleType};
+
+    /// An engine without its own `apply_changes`.
+    #[derive(Default)]
+    struct Plain(InMemoryEngine);
+
+    impl StorageEngine for Plain {
+        type Snapshot = <InMemoryEngine as StorageEngine>::Snapshot;
+        fn create_relation(&mut self, name: &str, ty: RelationType) -> Result<(), StorageError> {
+            self.0.create_relation(name, ty)
+        }
+        fn drop_relation(&mut self, name: &str) -> Result<(), StorageError> {
+            self.0.drop_relation(name)
+        }
+        fn relation_exists(&self, name: &str) -> bool {
+            self.0.relation_exists(name)
+        }
+        fn get_relation_metadata(&self, name: &str) -> Result<RelationMetadata, StorageError> {
+            self.0.get_relation_metadata(name)
+        }
+        fn list_relations(&self) -> Vec<String> {
+            self.0.list_relations()
+        }
+        fn load_relation(&self, name: &str) -> Result<Relation, StorageError> {
+            self.0.load_relation(name)
+        }
+        fn store_relation(&mut self, name: &str, value: &Relation) -> Result<(), StorageError> {
+            self.0.store_relation(name, value)
+        }
+        fn insert_tuple(&mut self, name: &str, tuple: Tuple) -> Result<(), StorageError> {
+            self.0.insert_tuple(name, tuple)
+        }
+        fn begin_transaction(&mut self) -> Result<Self::Snapshot, StorageError> {
+            self.0.begin_transaction()
+        }
+        fn rollback_transaction(&mut self, snapshot: Self::Snapshot) -> Result<(), StorageError> {
+            self.0.rollback_transaction(snapshot)
+        }
+    }
+
+    fn numbers(name: &str, values: &[i64]) -> Relation {
+        let heading = TupleType::new().with_attribute(name, ScalarType::Int);
+        let relation_type = RelationType::new(heading.clone());
+        let tuples = values
+            .iter()
+            .map(|&value| Tuple::new(heading.clone(), [(name.to_string(), value.into())]).unwrap());
+        Relation::from_tuples(relation_type, tuples).unwrap()
+    }
+
+    fn check_apply_changes(mut engine: impl StorageEngine) {
+        let start = numbers("n", &[1, 2, 3]);
+        engine
+            .create_relation("R", start.relation_type().clone())
+            .unwrap();
+        engine.store_relation("R", &start).unwrap();
+
+        // 9 is absent and 3 is present: both are no-ops.
+        engine
+            .apply_changes("R", &numbers("n", &[1, 9]), &numbers("n", &[3, 4]))
+            .unwrap();
+        let expected = numbers("n", &[2, 3, 4]);
+        assert_eq!(engine.load_relation("R").unwrap(), expected);
+        // The value handed in earlier is a value: it did not change.
+        assert!(start.contains(&tuple! { n: 1i64 }));
+
+        let (none, other) = (numbers("n", &[]), numbers("m", &[1]));
+        assert!(engine.apply_changes("R", &other, &none).is_err());
+        assert!(engine.apply_changes("R", &none, &other).is_err());
+        assert!(matches!(
+            engine.apply_changes("S", &none, &none),
+            Err(StorageError::RelationNotFound(_))
+        ));
+        assert_eq!(engine.load_relation("R").unwrap(), expected);
+    }
+
+    #[test]
+    fn default_apply_changes_stores_the_changed_value() {
+        check_apply_changes(Plain::default());
+    }
+
+    #[test]
+    fn in_memory_apply_changes_changes_the_value() {
+        check_apply_changes(InMemoryEngine::new());
     }
 }

@@ -273,12 +273,15 @@ impl<D: BlockDevice> HeapFile<D> {
         }
     }
 
-    /// Removes a reclaimed version slot from the index (when built).
+    /// Removes a reclaimed version slot from the index (when built), and
+    /// lets inserts look for room outside the hint page again.
     ///
     /// `tuple_bytes` are the slot's serialized tuple, read before the slot
     /// is freed. If they do not decode, the index can no longer locate the
     /// entry and is discarded instead.
     pub(super) fn key_index_note_remove(&mut self, tuple_bytes: &[u8], tuple_id: TupleId) {
+        // A page has room again.
+        self.full_for = usize::MAX;
         let KeyIndexState::Built(index) = &mut self.key_index else {
             return;
         };
@@ -382,6 +385,22 @@ impl<D: BlockDevice> HeapFile<D> {
     ) -> Result<Vec<VersionMetadata>, HeapError> {
         let versions = self.version_slots_of(tuple, version_pool)?;
         Ok(versions.into_iter().map(|(_, version)| version).collect())
+    }
+
+    /// Whether finding the versions of `count` tuples is cheaper with one
+    /// scan of the heap than with one [`version_slots_of`] lookup each: when
+    /// lookups scan the heap themselves, or when the tuples are a large part
+    /// of the relation (a lookup decodes a page's slot directory for one
+    /// tuple, a scan for all of its tuples).
+    ///
+    /// [`version_slots_of`]: Self::version_slots_of
+    pub(crate) fn prefers_scan(&self, count: usize) -> bool {
+        match &self.key_index {
+            KeyIndexState::Built(index) => count > index.len() / 4,
+            // Building the index is one scan, and later lookups reuse it.
+            KeyIndexState::Unbuilt => false,
+            KeyIndexState::Overflow => count > 1,
+        }
     }
 
     /// [`versions_of`](Self::versions_of) with the internal address of each

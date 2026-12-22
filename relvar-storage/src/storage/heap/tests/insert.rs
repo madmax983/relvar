@@ -491,7 +491,7 @@ fn test_sentry_find_page_for_insertion_error_propagation() {
     let mut heap = HeapFile::create(temp_file.path(), create_test_relation_type()).unwrap();
 
     let result: Result<(), HeapError> =
-        heap.find_page_for_insertion(|_, _| Err(HeapError::TupleTooLarge(10000)));
+        heap.find_page_for_insertion(1, |_, _| Err(HeapError::TupleTooLarge(10000)));
 
     assert!(matches!(result, Err(HeapError::TupleTooLarge(10000))));
 }
@@ -751,7 +751,7 @@ fn test_find_page_for_insertion_probes_hint_first_then_wraps() {
     heap.insert_hint = 2;
 
     let mut probed = Vec::new();
-    let result = heap.find_page_for_insertion(|_heap, page_id| {
+    let result = heap.find_page_for_insertion(1, |_heap, page_id| {
         probed.push(page_id);
         if page_id == 0 {
             Ok("found")
@@ -782,7 +782,7 @@ fn test_find_page_for_insertion_allocates_fresh_page_when_all_full() {
     heap.insert_hint = 1;
 
     let mut probed = Vec::new();
-    let result = heap.find_page_for_insertion(|_heap, page_id| {
+    let result = heap.find_page_for_insertion(1, |_heap, page_id| {
         probed.push(page_id);
         if page_id == 2 {
             Ok("fresh")
@@ -807,7 +807,7 @@ fn test_find_page_for_insertion_propagates_real_errors() {
     let mut heap = HeapFile::create_on_device(MemBlockDevice::new(), create_test_relation_type());
     heap.write_page_bytes(0, &[]).unwrap();
 
-    let result: Result<(), HeapError> = heap.find_page_for_insertion(|_heap, _page_id| {
+    let result: Result<(), HeapError> = heap.find_page_for_insertion(1, |_heap, _page_id| {
         Err(HeapError::Page(
             crate::storage::page::PageError::PageTooLarge,
         ))

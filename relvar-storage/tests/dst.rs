@@ -109,6 +109,26 @@ fn relation_of(values: &Ids) -> Relation {
     relation
 }
 
+/// Deletes `id` from `relvar`, whose value after that is `after`: by
+/// storing the new value, or by the change alone.
+fn remove(
+    engine: &mut Engine,
+    relvar: &str,
+    id: i64,
+    after: &Relation,
+    by_change: bool,
+) -> Result<(), relvar_core::storage_engine::StorageError> {
+    if by_change {
+        engine.apply_changes(
+            relvar,
+            &relation_of(&Ids::from([id])),
+            &relation_of(&Ids::new()),
+        )
+    } else {
+        engine.store_relation(relvar, after)
+    }
+}
+
 /// How one seed's machine misbehaves.
 #[derive(Debug, Clone, Copy)]
 enum Profile {
@@ -447,7 +467,10 @@ impl Sim {
         self.note(format!("  slot {slot} delete {name} {id}"));
         let target = name.clone();
         let value = relation_of(&kept);
-        match self.in_txn(slot, "delete", |e| e.store_relation(&target, &value)) {
+        let by_change = self.rng.below(2) == 0;
+        match self.in_txn(slot, "delete", |e| {
+            remove(e, &target, id, &value, by_change)
+        }) {
             Outcome::Ok(()) => {
                 if let Some(live) = &mut self.slots[slot] {
                     live.view.insert(name, kept);
@@ -555,7 +578,10 @@ impl Sim {
         let target = name.clone();
         let value = relation_of(&after[&name]);
         let outcome = if delete {
-            self.call("autocommit delete", |e| e.store_relation(&target, &value))
+            let by_change = self.rng.below(2) == 0;
+            self.call("autocommit delete", |e| {
+                remove(e, &target, id, &value, by_change)
+            })
         } else {
             self.call("autocommit insert", |e| {
                 e.insert_tuple(&target, tuple! { id: id })

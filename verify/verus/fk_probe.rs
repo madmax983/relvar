@@ -29,10 +29,11 @@
 //!   inserting `t` into the referencing relvar keeps the foreign key.
 //! - The invariant is kept by every way the runtime changes an entry:
 //!   `lemma_entry_insert` (staged values applied after a committed insert),
-//!   `lemma_entry_rebuild` (rebuilt from the new value after a delete,
-//!   update or assignment), `lemma_entry_invalidate` (dropped after a
+//!   `lemma_entry_rebuild` (rebuilt from the new value after an
+//!   assignment; a delete or update adjusts the entry by its change,
+//!   `key_index_delta.rs`), `lemma_entry_invalidate` (dropped after a
 //!   failed or undone write) and `lemma_entry_restore` (restored with the
-//!   state on rollback).
+//!   state on rollback, by the undo log of `key_index_delta.rs`).
 use vstd::prelude::*;
 use crate::model::*;
 
@@ -256,8 +257,8 @@ pub proof fn lemma_entry_insert(r: Relation, key_order: Seq<Name>, idx: Set<Seq<
     assert(lhs =~= rhs);
 }
 
-/// After a committed delete, update or assignment the runtime rebuilds the
-/// entry from the new value it holds.
+/// After a committed assignment the runtime rebuilds the entry from the new
+/// value it holds.
 pub proof fn lemma_entry_rebuild(r: Relation, key_order: Seq<Name>)
     ensures
         entry_inv(r, key_order, Some(key_vectors(r.body, key_order))),
@@ -272,7 +273,7 @@ pub proof fn lemma_entry_invalidate(r: Relation, key_order: Seq<Name>)
 {
 }
 
-/// A rollback restores the relvar and the entry taken together at `begin`,
+/// A rollback restores the relvar and the entry as they were at `begin`,
 /// so the invariant that held then holds again.
 pub proof fn lemma_entry_restore(r_begin: Relation, key_order: Seq<Name>, entry_begin: Option<Set<Seq<Val>>>)
     requires

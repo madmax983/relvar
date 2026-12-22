@@ -22,7 +22,6 @@
 
 use crate::constraints::ConstraintManagerError;
 use crate::database::Database;
-use crate::database::golden_rule::ForeignKeyScope;
 use crate::error::DatabaseError;
 use crate::storage_engine::StorageEngine;
 use crate::values::Relation;
@@ -272,7 +271,7 @@ impl<E: StorageEngine> Database<E> {
             .collect();
         let changed: Vec<&str> = finals.iter().map(|(name, _)| name.as_str()).collect();
         self.warm_referencing_entries(&changed);
-        self.validate_foreign_keys_for_changes(&changes, ForeignKeyScope::All)?;
+        self.validate_foreign_keys_for_changes(&changes)?;
 
         // 4. Write every final value as one guarded statement: several
         //    writes need engine-level atomicity even without assertions.

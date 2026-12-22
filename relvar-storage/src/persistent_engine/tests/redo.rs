@@ -247,3 +247,44 @@ fn pages_written_back_before_the_commit_are_undone() {
     // The dead transaction's id is not handed out again.
     assert!(engine.begin_transaction().unwrap().txn_id.value() > 2);
 }
+
+/// An engine over `provider` with `count` committed tuples only in the log,
+/// reopened.
+fn reopened_with(provider: &CountingProvider, count: i64) -> PersistentEngine<CountingProvider> {
+    let mut engine = PersistentEngine::open_on(provider.clone()).unwrap();
+    engine.create_relation("R", test_rel_type()).unwrap();
+    let txn = engine.begin_transaction().unwrap();
+    for id in 0..count {
+        engine
+            .insert_tuple("R", tuple! { id: id, name: "x" })
+            .unwrap();
+    }
+    engine.commit_transaction(txn).unwrap();
+    drop(engine);
+    PersistentEngine::open_on(provider.clone()).unwrap()
+}
+
+#[test]
+fn a_long_recovery_ends_with_a_checkpoint() {
+    let provider = CountingProvider::default();
+    let threshold = REDO_CHECKPOINT_CHANGES as i64;
+    let mut engine = reopened_with(&provider, threshold);
+    assert!(engine.take_auto_checkpoint_error().is_none());
+    let left = engine.wal_bytes();
+    assert!(left < 1024, "{left} bytes of log left");
+    drop(engine);
+    // Nothing is left to redo, and nothing is lost.
+    let engine = PersistentEngine::open_on(provider).unwrap();
+    let value = engine.load_relation("R").unwrap();
+    assert_eq!(value.cardinality(), REDO_CHECKPOINT_CHANGES);
+}
+
+#[test]
+fn a_short_recovery_writes_nothing() {
+    let provider = CountingProvider::default();
+    drop(reopened_with(&provider, 10));
+    let before = provider.flushes.load(Ordering::Relaxed);
+    let engine = PersistentEngine::open_on(provider.clone()).unwrap();
+    assert_eq!(engine.load_relation("R").unwrap().cardinality(), 10);
+    assert_eq!(provider.flushes.load(Ordering::Relaxed), before);
+}

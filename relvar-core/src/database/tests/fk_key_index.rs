@@ -102,6 +102,25 @@ impl StorageEngine for CountingEngine {
         self.inner.store_relation(name, relation)
     }
 
+    fn apply_changes(
+        &mut self,
+        name: &str,
+        removed: &Relation,
+        added: &Relation,
+    ) -> Result<(), StorageError> {
+        if removed.is_empty() {
+            // Tuple by tuple, so an injected failure leaves a partial batch.
+            for tuple in added.tuples() {
+                self.insert_tuple(name, tuple.clone())?;
+            }
+            return Ok(());
+        }
+        if self.fail_stores {
+            return Err(StorageError::Relation("injected store failure".to_string()));
+        }
+        self.inner.apply_changes(name, removed, added)
+    }
+
     fn insert_tuple(&mut self, name: &str, tuple: Tuple) -> Result<(), StorageError> {
         if self.fail_inserts_after.is_some_and(|n| self.inserts >= n) {
             return Err(StorageError::Relation(

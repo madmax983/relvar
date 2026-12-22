@@ -150,6 +150,27 @@ impl StorageEngine for InMemoryEngine {
         Ok(())
     }
 
+    fn apply_changes(
+        &mut self,
+        name: &str,
+        removed: &Relation,
+        added: &Relation,
+    ) -> Result<(), StorageError> {
+        let stored = self
+            .relations
+            .get_mut(name)
+            .ok_or_else(|| StorageError::RelationNotFound(name.to_string()))?;
+        let heading = stored.relation.relation_type();
+        if removed.relation_type() != heading || added.relation_type() != heading {
+            return Err(StorageError::Other(format!(
+                "Relation type mismatch for {name}"
+            )));
+        }
+        stored.relation.remove_all(removed);
+        stored.relation.extend_unchecked(added);
+        Ok(())
+    }
+
     fn insert_tuple(&mut self, name: &str, tuple: Tuple) -> Result<(), StorageError> {
         let stored = self
             .relations
