@@ -559,16 +559,13 @@ impl Tuple {
 
 impl core::hash::Hash for Tuple {
     fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
-        // Hash the tuple type first
-        self.tuple_type.hash(state);
-
-        // Hash the count
+        // Values only, in attribute-name order. Equal tuples have equal
+        // values in that order, which is all `Hash` needs, and tuples in one
+        // relation share a heading, so hashing it too would cost time on
+        // every tuple and tell none of them apart. Tuples that differ only
+        // in heading may collide; `Eq` tells them apart.
         self.values.len().hash(state);
-
-        // Since BTreeMap iterates in sorted order, we can hash directly
-        // without collecting and sorting first.
-        for (name, value) in &self.values {
-            name.hash(state);
+        for value in self.values.values() {
             value.hash(state);
         }
     }
