@@ -12,6 +12,9 @@ struct CrashDisk {
     current: Vec<[u8; PAGE_SIZE]>,
     pending: Vec<Op>,
     fail_flush: bool,
+    /// Linux `fsync`: a failed flush drops the dirty data from the medium's
+    /// point of view, while reads still see it.
+    drop_on_failure: bool,
     flushes: usize,
 }
 
@@ -97,6 +100,9 @@ impl BlockDevice for CrashDisk {
 
     fn flush(&mut self) -> Result<(), FlushFailed> {
         if self.fail_flush {
+            if self.drop_on_failure {
+                self.pending.clear();
+            }
             return Err(FlushFailed);
         }
         for op in core::mem::take(&mut self.pending) {
@@ -167,7 +173,7 @@ fn flush_journals_the_before_image_before_writing_in_place() {
     device.write_page(0, &image(1)).unwrap();
     device.flush().unwrap();
     device.write_page(0, &image(2)).unwrap();
-    device.spill().unwrap();
+    device.write_back().unwrap();
     // The journal is durable and holds page 0's flushed image...
     let journal = device.journal();
     assert!(journal.pending.is_empty());
@@ -188,7 +194,7 @@ fn torn_page_is_put_back_to_its_flushed_image() {
     device.write_page(0, &image(1)).unwrap();
     device.flush().unwrap();
     device.write_page(0, &image(2)).unwrap();
-    device.spill().unwrap();
+    device.write_back().unwrap();
 
     let mut device = crash_and_reopen(device, tear_all(0b0000_1111));
     assert_eq!(device.repaired_pages(), 1);
@@ -203,7 +209,7 @@ fn torn_first_write_of_a_page_is_put_back_to_zeros() {
     device.write_page(0, &image(1)).unwrap();
     device.flush().unwrap();
     device.write_page(1, &image(2)).unwrap();
-    device.spill().unwrap();
+    device.write_back().unwrap();
 
     let mut device = crash_and_reopen(device, tear_all(0b0000_0001));
     assert_eq!(device.repaired_pages(), 1);
@@ -219,7 +225,7 @@ fn whole_newer_page_is_kept() {
     device.write_page(0, &image(1)).unwrap();
     device.flush().unwrap();
     device.write_page(0, &image(2)).unwrap();
-    device.spill().unwrap();
+    device.write_back().unwrap();
 
     let mut device = crash_and_reopen(device, || Fate::Keep);
     assert_eq!(device.repaired_pages(), 0);
@@ -271,7 +277,7 @@ fn reopening_seals_the_journal() {
     device.write_page(0, &image(1)).unwrap();
     device.flush().unwrap();
     device.write_page(0, &image(2)).unwrap();
-    device.spill().unwrap();
+    device.write_back().unwrap();
     let device = crash_and_reopen(device, tear_all(0b1000_0001));
     assert_eq!(device.repaired_pages(), 1);
     let mut journal = device.journal().clone();
@@ -291,7 +297,7 @@ fn newest_epoch_wins_when_an_old_entry_survives() {
     device.write_page(1, &image(9)).unwrap();
     device.flush().unwrap();
     device.write_page(0, &image(3)).unwrap();
-    device.spill().unwrap();
+    device.write_back().unwrap();
     // Journal now: the seal of epoch 2 and one entry of epoch 3. Pretend
     // the seal was lost and an entry of epoch 1 survived after it.
     let stale_header = entry_header(1, 0, &image(1));
@@ -340,11 +346,70 @@ fn failed_inner_flush_keeps_the_pages_protected() {
     device.inner.fail_flush = false;
     device.write_page(0, &image(3)).unwrap();
     device.write_page(1, &image(4)).unwrap();
-    device.spill().unwrap();
+    device.write_back().unwrap();
 
     let mut device = crash_and_reopen(device, tear_all(0b0011_0000));
     assert_eq!(read(&mut device, 0), image(1));
     assert_eq!(read(&mut device, 1), [0u8; PAGE_SIZE]);
+}
+
+/// Issue #1274: the flush after a failed one must not report pages the
+/// failure dropped as durable.
+#[test]
+fn a_flush_after_a_failed_one_writes_the_pages_again() {
+    let mut device = open(CrashDisk::default(), CrashDisk::default());
+    device.inner.drop_on_failure = true;
+    device.write_page(0, &image(1)).unwrap();
+    device.inner.fail_flush = true;
+    assert!(device.flush().is_err());
+    device.inner.fail_flush = false;
+    assert!(!device.has_lost_writes(), "the page is still in memory");
+    device.flush().unwrap();
+
+    let mut device = crash_and_reopen(device, || Fate::Lose);
+    assert_eq!(read(&mut device, 0), image(1));
+}
+
+#[test]
+fn a_failed_flush_after_a_write_back_refuses_every_operation() {
+    let mut device = open(CrashDisk::default(), CrashDisk::default());
+    device.write_page(0, &image(1)).unwrap();
+    device.write_back().unwrap();
+    device.inner.fail_flush = true;
+    assert!(matches!(device.flush(), Err(JournalError::Inner(_))));
+    device.inner.fail_flush = false;
+
+    assert!(device.has_lost_writes());
+    let mut page = [0u8; PAGE_SIZE];
+    assert_eq!(device.flush(), Err(JournalError::LostWrites));
+    assert_eq!(device.write_back(), Err(JournalError::LostWrites));
+    assert_eq!(
+        device.read_page(0, &mut page),
+        Err(JournalError::LostWrites)
+    );
+    assert_eq!(device.write_page(0, &page), Err(JournalError::LostWrites));
+    assert_eq!(device.truncate(0), Err(JournalError::LostWrites));
+
+    // Opening again works, with the page as of the last flush.
+    let mut device = crash_and_reopen(device, || Fate::Lose);
+    assert_eq!(read(&mut device, 0), [0u8; PAGE_SIZE]);
+}
+
+#[test]
+fn a_flush_with_nothing_to_write_does_no_io() {
+    let mut device = open(CrashDisk::default(), CrashDisk::default());
+    device.write_page(0, &image(1)).unwrap();
+    device.flush().unwrap();
+    let flushes = device.inner().flushes;
+    device.flush().unwrap();
+    assert_eq!(device.inner().flushes, flushes);
+    device.truncate(0).unwrap();
+    device.flush().unwrap();
+    assert_eq!(
+        device.inner().flushes,
+        flushes + 1,
+        "a truncation is flushed"
+    );
 }
 
 #[test]
@@ -433,6 +498,8 @@ fn error_display_names_the_device() {
     let journal: JournalError<u8, u8> = JournalError::Journal(2);
     assert_eq!(alloc::format!("{inner}"), "page device error: 1");
     assert_eq!(alloc::format!("{journal}"), "page journal error: 2");
+    let lost: JournalError<u8, u8> = JournalError::LostWrites;
+    assert!(alloc::format!("{lost}").contains("reopen"));
 }
 
 /// One step of a random history.
@@ -472,14 +539,23 @@ proptest::proptest! {
     fn prop_every_page_recovers_whole(
         steps in proptest::collection::vec(step(), 1..60),
         threshold in 1usize..4,
+        drop_on_failure in proptest::bool::ANY,
     ) {
         let mut device = JournaledDevice::open_with_spill_threshold(
-            CrashDisk::default(), CrashDisk::default(), threshold).unwrap();
+            CrashDisk { drop_on_failure, ..CrashDisk::default() },
+            CrashDisk { drop_on_failure, ..CrashDisk::default() },
+            threshold).unwrap();
         // Per page: the image at the last successful flush, and every image
         // written since.
         let mut flushed: BTreeMap<PageId, [u8; PAGE_SIZE]> = BTreeMap::new();
         let mut since: BTreeMap<PageId, Vec<[u8; PAGE_SIZE]>> = BTreeMap::new();
         for step in steps {
+            // Lost writes leave only one way on: reopening.
+            let step = if device.has_lost_writes() {
+                Step::Crash { fates: vec![1] }
+            } else {
+                step
+            };
             match step {
                 Step::Write { page_id, fill } => {
                     let data = image(fill);
@@ -495,8 +571,9 @@ proptest::proptest! {
                     }
                 }
                 Step::FailingFlush => {
+                    let nothing_to_do = device.dirty.is_empty() && !device.unflushed;
                     device.inner.fail_flush = true;
-                    proptest::prop_assert!(device.flush().is_err());
+                    proptest::prop_assert_eq!(device.flush().is_ok(), nothing_to_do);
                     device.inner.fail_flush = false;
                 }
                 Step::Crash { fates } => {

@@ -21,11 +21,10 @@
 //! write to a page was preceded by a durable journal entry, tagged with the
 //! current epoch, holding the page as of that flush. Epochs only grow, so the
 //! entry with the highest epoch for a torn page is that one. The engine
-//! flushes a heap before it writes a commit record (WAL-before-data), so a
-//! before-image holds every version any committed transaction left on the
-//! page. What it lacks, or what an intact page newer than its before-image
-//! holds, belongs to transactions that never committed, and recovery's undo
-//! pass handles those versions as it always has.
+//! flushes every heap before it truncates the WAL, so a before-image holds
+//! every version older than the log. What it lacks is redone from the WAL, which holds every change since
+//! that flush, and versions of transactions that never committed are undone
+//! (ADR 0011).
 //!
 //! The proof is `verify/verus/page_journal.rs`.
 //!
@@ -35,8 +34,22 @@
 //! Writes therefore stay in memory (`dirty`) until [`flush`](BlockDevice::flush),
 //! or until more than the spill threshold of pages are dirty. Then every
 //! dirty page not journaled yet this epoch is journaled in one batch with
-//! one journal flush, and the pages go to `inner`. A commit costs two
-//! flushes (journal, then heap) instead of one.
+//! one journal flush, and the pages go to `inner`. The engine flushes heaps
+//! only at a checkpoint (ADR 0011), so a commit costs neither flush.
+//! A caller that must make something durable before pages reach `inner`
+//! (the engine's WAL) watches [`dirty_pages`](JournaledDevice::dirty_pages)
+//! and calls [`write_back`](JournaledDevice::write_back) itself before the
+//! threshold is hit.
+//!
+//! # A failed flush
+//!
+//! After a failed `fsync` an OS may drop the dirty data and still show it to
+//! readers, so a later flush that succeeds proves nothing about pages
+//! written before the failure (issue #1274). The pages a flush writes
+//! therefore stay in memory until it succeeds, and the next flush writes
+//! them again. Pages written back earlier in the epoch are no longer in
+//! memory: if a flush fails after a write-back, the device refuses every
+//! operation with [`JournalError::LostWrites`] until it is opened again.
 //!
 //! # Journal layout
 //!
@@ -106,6 +119,9 @@ pub enum JournalError<D, J> {
     Inner(D),
     /// The journal device failed.
     Journal(J),
+    /// An earlier flush failed after pages had already been written back, so
+    /// the device may have lost them. Only opening the device again helps.
+    LostWrites,
 }
 
 impl<D: core::fmt::Debug, J: core::fmt::Debug> core::fmt::Display for JournalError<D, J> {
@@ -113,6 +129,9 @@ impl<D: core::fmt::Debug, J: core::fmt::Debug> core::fmt::Display for JournalErr
         match self {
             Self::Inner(error) => write!(f, "page device error: {error:?}"),
             Self::Journal(error) => write!(f, "page journal error: {error:?}"),
+            Self::LostWrites => f.write_str(
+                "an earlier flush failed and may have lost written pages; reopen the database",
+            ),
         }
     }
 }
@@ -273,12 +292,21 @@ pub struct JournaledDevice<D, J> {
     next_entry: u64,
     spill_threshold: usize,
     repaired: usize,
+    /// Whether `inner` holds changes made since its last successful flush
+    /// that `dirty` does not (pages written back, a truncation).
+    unflushed: bool,
+    /// Whether a flush failed while `unflushed` was set.
+    lost_writes: bool,
 }
 
 impl<D: BlockDevice, J: BlockDevice> JournaledDevice<D, J> {
     /// Opens a journaled device and repairs it: every page of `inner` that
     /// fails its checksum and has a live journal entry is put back to the
     /// entry's image (the newest one), and `inner` is flushed.
+    ///
+    /// A page with a live entry that looks whole is written again too: after
+    /// a failed flush the OS may show an image the medium does not hold, and
+    /// the entry is about to be sealed.
     ///
     /// A page that fails its checksum with no live entry is left alone:
     /// reading it fails loudly in the heap. With pages written only through
@@ -312,14 +340,13 @@ impl<D: BlockDevice, J: BlockDevice> JournaledDevice<D, J> {
             inner
                 .read_page(*page_id, &mut current)
                 .map_err(JournalError::Inner)?;
-            if !page_image_is_intact(&current) {
-                inner
-                    .write_page(*page_id, image)
-                    .map_err(JournalError::Inner)?;
-                repaired += 1;
-            }
+            let whole = page_image_is_intact(&current);
+            inner
+                .write_page(*page_id, if whole { &current } else { image })
+                .map_err(JournalError::Inner)?;
+            repaired += usize::from(!whole);
         }
-        if repaired > 0 {
+        if !contents.newest.is_empty() {
             inner.flush().map_err(JournalError::Inner)?;
         }
 
@@ -332,8 +359,10 @@ impl<D: BlockDevice, J: BlockDevice> JournaledDevice<D, J> {
             next_entry: 0,
             spill_threshold: spill_threshold.max(1),
             repaired,
+            unflushed: false,
+            lost_writes: false,
         };
-        // The repairs are durable, so every live entry has done its job:
+        // Those pages are durable now, so every live entry has done its job:
         // seal them all. New entries start above every epoch in the journal.
         if !contents.newest.is_empty() {
             device.seal_epoch();
@@ -389,10 +418,36 @@ impl<D: BlockDevice, J: BlockDevice> JournaledDevice<D, J> {
         }
     }
 
-    /// Journals every dirty page not journaled yet this epoch (one journal
-    /// flush), then hands every dirty page to `inner` without flushing it.
-    fn spill(&mut self) -> Result<(), JournalError<D::Error, J::Error>> {
+    /// Whether an earlier flush failure may have lost pages, so that every
+    /// operation fails until the device is opened again.
+    #[must_use]
+    pub const fn has_lost_writes(&self) -> bool {
+        self.lost_writes
+    }
+
+    fn ensure_no_lost_writes(&self) -> Result<(), JournalError<D::Error, J::Error>> {
+        if self.lost_writes {
+            Err(JournalError::LostWrites)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Frees the memory dirty pages take without flushing `inner`: journals
+    /// every dirty page not journaled yet this epoch (one journal flush),
+    /// then hands every dirty page to `inner`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the device's error if a journal or page write fails. The pages
+    /// not handed over stay dirty.
+    pub fn write_back(&mut self) -> Result<(), JournalError<D::Error, J::Error>> {
+        self.ensure_no_lost_writes()?;
+        if self.dirty.is_empty() {
+            return Ok(());
+        }
         self.journal_dirty_pages()?;
+        self.unflushed = true;
         while let Some((page_id, image)) = self.dirty.pop_first() {
             if let Err(error) = self.inner.write_page(page_id, &image) {
                 // Keep it: reads must still see it, and a retry writes it.
@@ -440,6 +495,7 @@ impl<D: BlockDevice, J: BlockDevice> BlockDevice for JournaledDevice<D, J> {
     type Error = JournalError<D::Error, J::Error>;
 
     fn read_page(&mut self, page_id: PageId, buf: &mut [u8; PAGE_SIZE]) -> Result<(), Self::Error> {
+        self.ensure_no_lost_writes()?;
         if let Some(image) = self.dirty.get(&page_id) {
             buf.copy_from_slice(&image[..]);
             return Ok(());
@@ -450,6 +506,7 @@ impl<D: BlockDevice, J: BlockDevice> BlockDevice for JournaledDevice<D, J> {
     }
 
     fn write_page(&mut self, page_id: PageId, buf: &[u8; PAGE_SIZE]) -> Result<(), Self::Error> {
+        self.ensure_no_lost_writes()?;
         match self.dirty.get_mut(&page_id) {
             Some(image) => image.copy_from_slice(buf),
             None => {
@@ -457,17 +514,35 @@ impl<D: BlockDevice, J: BlockDevice> BlockDevice for JournaledDevice<D, J> {
             }
         }
         if self.dirty.len() > self.spill_threshold {
-            self.spill()?;
+            self.write_back()?;
         }
         Ok(())
     }
 
     /// Journals the dirty pages, writes them and flushes `inner`. On success
     /// the epoch ends: its entries are sealed and a new epoch starts.
+    ///
+    /// The pages stay in memory until the flush succeeds: a failed one may
+    /// have dropped them, so the next flush must write them again. With
+    /// nothing to make durable this does no I/O.
     fn flush(&mut self) -> Result<(), Self::Error> {
-        self.spill()?;
-        self.inner.flush().map_err(JournalError::Inner)?;
+        self.ensure_no_lost_writes()?;
+        if self.dirty.is_empty() && !self.unflushed {
+            return Ok(());
+        }
+        self.journal_dirty_pages()?;
+        for (page_id, image) in &self.dirty {
+            self.inner
+                .write_page(*page_id, image)
+                .map_err(JournalError::Inner)?;
+        }
+        if let Err(error) = self.inner.flush() {
+            self.lost_writes = self.unflushed;
+            return Err(JournalError::Inner(error));
+        }
         // Every page is durable: no entry is needed any more.
+        self.dirty.clear();
+        self.unflushed = false;
         if !self.journaled.is_empty() {
             self.journaled.clear();
             self.seal_epoch();
@@ -485,7 +560,9 @@ impl<D: BlockDevice, J: BlockDevice> BlockDevice for JournaledDevice<D, J> {
     }
 
     fn truncate(&mut self, page_count: PageId) -> Result<(), Self::Error> {
+        self.ensure_no_lost_writes()?;
         self.dirty.retain(|page_id, _| *page_id < page_count);
+        self.unflushed = true;
         self.inner.truncate(page_count).map_err(JournalError::Inner)
     }
 }
