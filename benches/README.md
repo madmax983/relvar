@@ -93,6 +93,17 @@ Tests the performance of the complete database API.
 **Realistic Workloads:**
 - `realistic_workload/mixed_operations` - Mixed insert/query/update/delete
 
+### Write-Path Benchmarks (`relvar/benches/write_path.rs`)
+
+Measures the durable write path on files, against a relvar of 10,000 tuples
+(ADR 0011 and ADR 0012): `autocommit_insert`, `transaction_of_100_inserts`,
+`bulk_load_10000`, `point_update`, `point_delete`, `empty_transaction` and
+`reopen_after_10000_inserts`.
+
+```bash
+cargo bench -p relvar --bench write_path
+```
+
 **Key Metrics:**
 - Throughput: operations/second
 - Latency: time per operation

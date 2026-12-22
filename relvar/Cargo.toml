@@ -55,6 +55,12 @@ harness = false
 required-features = ["storage"]
 
 [[bench]]
+name = "write_path"
+harness = false
+# Benchmarks PersistentEngine.
+required-features = ["storage"]
+
+[[bench]]
 name = "insert_path"
 harness = false
 # Benchmarks PersistentEngine alongside InMemoryEngine.

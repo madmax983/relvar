@@ -20,9 +20,10 @@
 //! - `theorem_crash_then_repair_is_whole`: from any reachable state, after
 //!   any crash (each pending write lost, kept or torn) and the repair at
 //!   open, the page is whole, and it is either its image at the last
-//!   successful flush or an image written since. Nothing a committed
-//!   transaction left on the page is lost (it was flushed before its commit
-//!   record), and no image appears that nobody wrote.
+//!   successful flush or an image written since. What the last checkpoint
+//!   left on the page is not lost (it was flushed before the log was
+//!   truncated; later committed changes are redone from the log,
+//!   `redo.rs`), and no image appears that nobody wrote.
 //! - `lemma_untouched_page_is_kept`: a page with no write in flight is not
 //!   changed by a crash or the repair, whatever stale entries the journal
 //!   holds.
@@ -176,6 +177,10 @@ pub open spec fn flush_ok(s: Page) -> Page {
 
 /// A failed flush that drops dirty data, as Linux does: some pending
 /// writes reached the medium (the last of them, `k`, wins), or none.
+/// Linux goes on showing readers the dropped image, and a later flush
+/// succeeds without writing it, so the runtime takes no further step from
+/// here: the device refuses every operation until it is reopened
+/// (`JournalError::LostWrites`, issue #1274), which is a crash and a repair.
 pub open spec fn flush_dropped(s: Page, k: Option<nat>) -> Page {
     Page {
         durable: match k {

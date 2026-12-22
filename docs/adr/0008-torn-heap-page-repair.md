@@ -224,6 +224,8 @@ brought it to the numbers above. What remains on the commit path is the
 fourth fsync. Putting the before-images in the WAL, which is flushed
 before the heaps anyway, would remove it, at the cost of coupling the heap
 to the WAL and 4 KiB of WAL per page per commit; that is left for later.
+(Superseded by [ADR 0011](0011-commit-by-log-only-and-redo.md): a commit
+no longer flushes the heap or its journal, so the fourth fsync is gone.)
 - A heap uses up to 4 MiB of memory for dirty pages between flushes. A
   larger transaction spills to the device early, still journaled.
 - Each relvar has a second device. On a directory provider that is a
