@@ -171,9 +171,7 @@ impl Relation {
             return Err(UnionError);
         }
 
-        self.body.reserve(other.cardinality());
-        self.body.extend(other.tuples().cloned());
-
+        self.extend_unchecked(other);
         Ok(self)
     }
 }

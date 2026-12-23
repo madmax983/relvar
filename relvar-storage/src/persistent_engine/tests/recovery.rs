@@ -414,14 +414,13 @@ fn test_reopen_resets_version_pool() {
 }
 
 #[test]
-fn test_durable_begin_lost_insert_never_reuses_txn_id() {
-    // Durable Begin (flushed) + lost Insert (buffered, never flushed):
+fn test_id_of_a_transaction_with_pages_on_disk_is_never_reused() {
+    // Whatever a transaction left on disk, its Begin is durable too:
     // recovery replays the Begin, finds no Commit, treats the transaction
     // as aborted — and must never hand its ID to a new transaction, or the
     // physically-present-but-invisible tuple could become visible.
     let temp_dir = TempDir::new().unwrap();
 
-    // Crash window: the Begin record is durable, the Insert record is not.
     {
         let mut engine = PersistentEngine::open(temp_dir.path()).unwrap();
         engine.create_relation("TEST", test_rel_type()).unwrap();
@@ -431,9 +430,9 @@ fn test_durable_begin_lost_insert_never_reuses_txn_id() {
         engine
             .insert_tuple("TEST", tuple! { id: 1i64, name: "Lost" })
             .unwrap();
-        // Simulated crash: drop without commit, abort, or flush. The WAL
-        // buffer (holding the Insert) is discarded; the heap file may
-        // still physically hold the tuple.
+        // The heap page reaches the disk, which makes the log durable
+        // first. Then the engine crashes without a commit or abort.
+        force_heaps_to_disk(&mut engine);
     }
 
     // Reopen: the crashed transaction's ID must not be reused, and its

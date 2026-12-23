@@ -19,17 +19,6 @@ use alloc::string::String;
 use alloc::string::ToString;
 use alloc::vec::Vec;
 
-/// Which foreign keys a statement can affect, given the relvars it changes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ForeignKeyScope {
-    /// Foreign keys out of and into the changed relvars.
-    All,
-    /// Only foreign keys into the changed relvars. Sufficient when every
-    /// change only removes tuples: a subset of a relvar that satisfied its
-    /// own foreign keys still satisfies them.
-    ReferencedOnly,
-}
-
 /// Builds the foreign-key violation error for `fk` declared on `referencing`.
 pub(crate) fn foreign_key_violation(referencing: &str, fk: &ForeignKey) -> DatabaseError {
     DatabaseError::Constraint(ConstraintManagerError::ForeignKeyViolation(format!(
@@ -195,9 +184,8 @@ impl<E: StorageEngine> Database<E> {
     /// candidate post-statement state (TTM RM Prescription 23).
     ///
     /// `changes` lists every relvar the statement assigns, with its new
-    /// value. A foreign key is checked if its referencing relvar changed
-    /// (only with [`ForeignKeyScope::All`]) or its referenced relvar
-    /// changed. Each side is evaluated on the relvar's new value when the
+    /// value. A foreign key is checked if its referencing or its referenced
+    /// relvar changed. Each side is evaluated on the relvar's new value when the
     /// statement assigns it and on its stored value otherwise, so a
     /// self-referencing foreign key compares the new value with itself.
     ///
@@ -218,18 +206,14 @@ impl<E: StorageEngine> Database<E> {
     pub(crate) fn validate_foreign_keys_for_changes(
         &self,
         changes: &[(&str, &Relation)],
-        scope: ForeignKeyScope,
     ) -> Result<(), DatabaseError> {
         let mut to_check: Vec<(&str, &ForeignKey)> = Vec::new();
         for (name, _) in changes {
-            let own = match scope {
-                ForeignKeyScope::All => self
-                    .constraints
-                    .get_foreign_key_constraints(name)
-                    .map(|own| own.foreign_keys())
-                    .unwrap_or_default(),
-                ForeignKeyScope::ReferencedOnly => &[],
-            };
+            let own = self
+                .constraints
+                .get_foreign_key_constraints(name)
+                .map(|own| own.foreign_keys())
+                .unwrap_or_default();
             let candidates = own.iter().map(|fk| (*name, fk)).chain(
                 self.constraints
                     .referencing_foreign_keys(name)

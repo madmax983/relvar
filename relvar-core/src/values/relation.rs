@@ -131,7 +131,21 @@ pub struct Relation {
     /// The relation type (heading) that defines the structure.
     relation_type: RelationType,
     /// The body: a set of tuples conforming to the heading.
-    pub(crate) body: HashSet<Tuple>,
+    ///
+    /// Shared between clones and copied on the first write to a shared body,
+    /// so cloning a relation value costs O(1) whatever its cardinality.
+    /// Values stay values: a write through one clone is never seen by
+    /// another.
+    #[serde(serialize_with = "serialize_shared_body")]
+    body: Arc<HashSet<Tuple>>,
+}
+
+/// Serializes a shared body exactly as the set it holds.
+fn serialize_shared_body<S: serde::Serializer>(
+    body: &Arc<HashSet<Tuple>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    body.as_ref().serialize(serializer)
 }
 
 /// Wire shape of [`Relation`]: decoded first, then validated by `TryFrom` so
@@ -161,7 +175,7 @@ impl TryFrom<RelationUnchecked> for Relation {
         }
         Ok(Self {
             relation_type: unchecked.relation_type,
-            body: unchecked.body,
+            body: Arc::new(unchecked.body),
         })
     }
 }
@@ -180,7 +194,7 @@ impl core::hash::Hash for Relation {
         // Hash all tuples in a deterministic way by XORing their hashes
         // This works because XOR is commutative and associative
         let mut combined_hash = 0u64;
-        for tuple in &self.body {
+        for tuple in self.body.iter() {
             let mut hasher = crate::collections::new_hasher();
             tuple.hash(&mut hasher);
             combined_hash ^= core::hash::Hasher::finish(&hasher);
@@ -234,7 +248,7 @@ impl IntoIterator for Relation {
     type IntoIter = hashbrown::hash_set::IntoIter<Tuple>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.body.into_iter()
+        Arc::unwrap_or_clone(self.body).into_iter()
     }
 }
 
@@ -274,7 +288,7 @@ impl Relation {
     pub fn new(relation_type: RelationType) -> Self {
         Self {
             relation_type,
-            body: HashSet::new(),
+            body: Arc::new(HashSet::new()),
         }
     }
 
@@ -297,7 +311,7 @@ impl Relation {
     pub fn with_capacity(relation_type: RelationType, capacity: usize) -> Self {
         Self {
             relation_type,
-            body: HashSet::with_capacity(capacity),
+            body: Arc::new(HashSet::with_capacity(capacity)),
         }
     }
 
@@ -387,7 +401,7 @@ impl Relation {
 
         Ok(Self {
             relation_type,
-            body,
+            body: Arc::new(body),
         })
     }
 
@@ -425,7 +439,7 @@ impl Relation {
 
         Self {
             relation_type,
-            body,
+            body: Arc::new(body),
         }
     }
 
@@ -438,7 +452,7 @@ impl Relation {
     pub(crate) fn from_body_unchecked(relation_type: RelationType, body: HashSet<Tuple>) -> Self {
         Self {
             relation_type,
-            body,
+            body: Arc::new(body),
         }
     }
 
@@ -596,7 +610,7 @@ impl Relation {
             return Err(RelationError);
         }
 
-        Ok(self.body.insert(tuple))
+        Ok(Arc::make_mut(&mut self.body).insert(tuple))
     }
 
     /// Checks if the relation contains a specific tuple.
@@ -739,8 +753,36 @@ impl Relation {
     where
         F: FnMut(&Tuple) -> bool,
     {
-        self.body.retain(|tuple| predicate(tuple));
+        match Arc::get_mut(&mut self.body) {
+            Some(body) => body.retain(|tuple| predicate(tuple)),
+            // Shared with another value: copy only the tuples kept.
+            None => {
+                let kept = self.body.iter().filter(|tuple| predicate(tuple));
+                self.body = Arc::new(kept.cloned().collect());
+            }
+        }
         self
+    }
+
+    /// Adds every tuple of `other`, which must have the same heading.
+    pub(crate) fn extend_unchecked(&mut self, other: &Relation) {
+        if other.is_empty() {
+            return;
+        }
+        let body = Arc::make_mut(&mut self.body);
+        body.reserve(other.cardinality());
+        body.extend(other.tuples().cloned());
+    }
+
+    /// Removes every tuple of `other` in O(|other|).
+    pub(crate) fn remove_all(&mut self, other: &Relation) {
+        if other.is_empty() {
+            return;
+        }
+        let body = Arc::make_mut(&mut self.body);
+        for tuple in other.tuples() {
+            body.remove(tuple);
+        }
     }
 }
 
@@ -766,6 +808,39 @@ mod tests {
         let relation = Relation::new(rel_type);
 
         assert_eq!(relation.relation_type().heading(), &heading);
+    }
+
+    fn numbers(values: &[i64]) -> Relation {
+        let heading = TupleType::new().with_attribute("n", ScalarType::Int);
+        let tuples = values.iter().map(|&n| tuple! { n: n });
+        Relation::from_tuples(RelationType::new(heading), tuples).unwrap()
+    }
+
+    #[test]
+    fn clones_share_the_body_until_one_is_written() {
+        let original = numbers(&[1, 2]);
+        let mut copy = original.clone();
+        assert!(Arc::ptr_eq(&original.body, &copy.body));
+        copy.insert(tuple! { n: 3i64 }).unwrap();
+        assert_eq!(original, numbers(&[1, 2]));
+        assert_eq!(copy, numbers(&[1, 2, 3]));
+    }
+
+    #[test]
+    fn restricting_a_shared_relation_leaves_the_other_value_alone() {
+        let original = numbers(&[1, 2, 3]);
+        let odd = original
+            .clone()
+            .restrict_into(|t| t.get("n") != Some(&ScalarValue::Int(2)));
+        assert_eq!(odd, numbers(&[1, 3]));
+        assert_eq!(original, numbers(&[1, 2, 3]));
+    }
+
+    #[test]
+    fn consuming_a_shared_relation_leaves_the_other_value_alone() {
+        let original = numbers(&[1, 2]);
+        assert_eq!(original.clone().into_iter().count(), 2);
+        assert_eq!(original.cardinality(), 2);
     }
 
     #[test]

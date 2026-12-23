@@ -106,9 +106,13 @@ fn test_double_rollback_is_rejected() {
     let snapshot = engine.begin_transaction().unwrap();
     let txn_id = snapshot.txn_id;
     let stale = snapshot.clone();
+    engine
+        .insert_tuple("TEST", tuple! { id: 1i64, name: "Alice" })
+        .unwrap();
     engine.rollback_transaction(snapshot).unwrap();
 
     assert!(engine.rollback_transaction(stale).is_err());
+    engine.flush_wal().unwrap();
     assert_eq!(abort_records(&mut engine, txn_id), 1);
 }
 
@@ -126,7 +130,7 @@ fn test_commit_after_uncertain_commit_is_rejected() {
     engine
         .insert_tuple("TEST", tuple! { id: 1i64, name: "Alice" })
         .unwrap();
-    engine.wal.inject_flush_failure_in(1);
+    engine.wal.inject_next_flush_failure();
     assert!(engine.commit_transaction(snapshot).is_err());
 
     assert!(engine.commit_transaction(stale).is_err());

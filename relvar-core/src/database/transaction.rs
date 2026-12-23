@@ -1,6 +1,7 @@
 //! Database Transaction Control (TCL) operations.
 
 use crate::database::Database;
+use crate::database::key_index_undo::KeyIndexUndo;
 use crate::error::DatabaseError;
 use crate::storage_engine::{IsolationLevel, StorageEngine};
 use alloc::string::ToString;
@@ -103,9 +104,9 @@ impl<E: StorageEngine> Database<E> {
 
         let snapshot = self.engine.begin_transaction_with_isolation(level)?;
         self.transaction_snapshot = Some(snapshot);
-        // Snapshot the key index too: rollback must restore it alongside
-        // the engine state (#23).
-        self.key_index_snapshot = Some(self.key_index.clone());
+        // Rollback must restore the key index alongside the engine state
+        // (#23): record how to undo each change made to it from here on.
+        self.key_index_undo = Some(KeyIndexUndo::default());
         self.transaction_isolation = Some(level);
         self.in_transaction = true;
         Ok(())
@@ -147,8 +148,9 @@ impl<E: StorageEngine> Database<E> {
     ///
     /// # Durability
     ///
-    /// If using a persistent storage engine, this ensures all data and WAL entries
-    /// are flushed to disk.
+    /// With a persistent storage engine, the transaction survives a crash once
+    /// this returns `Ok`. If it returns an error because the log could not be
+    /// flushed, whether it committed is known only after a reopen.
     ///
     /// # Examples
     ///
@@ -175,16 +177,14 @@ impl<E: StorageEngine> Database<E> {
             // database-side transaction state too. This covers e.g. a
             // serializable validation failure, where the engine aborted
             // the transaction instead of committing it.
-            if let Some(index_snapshot) = self.key_index_snapshot.take() {
-                self.key_index = index_snapshot;
-            }
+            self.restore_key_index();
             self.transaction_isolation = None;
             self.in_transaction = false;
             return Err(engine_error.into());
         }
 
-        // The index already reflects the committed state; drop the snapshot.
-        self.key_index_snapshot = None;
+        // The index already reflects the committed state; drop the undo log.
+        self.key_index_undo = None;
 
         self.transaction_isolation = None;
         self.in_transaction = false;
@@ -222,9 +222,7 @@ impl<E: StorageEngine> Database<E> {
         }
 
         // Restore the key index to its pre-transaction state (#23).
-        if let Some(index_snapshot) = self.key_index_snapshot.take() {
-            self.key_index = index_snapshot;
-        }
+        self.restore_key_index();
 
         self.transaction_isolation = None;
         self.in_transaction = false;

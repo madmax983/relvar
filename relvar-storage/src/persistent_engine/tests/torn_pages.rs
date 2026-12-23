@@ -27,7 +27,7 @@ fn every_heap_has_a_page_journal_for_its_lifetime() {
 }
 
 #[test]
-fn committed_heap_pages_are_checksummed_and_the_journal_is_sealed() {
+fn checkpointed_heap_pages_are_checksummed_and_the_journal_is_sealed() {
     let mut provider = MemProvider::new();
     let mut engine = engine_on(&provider);
     engine.create_relation("TEST", test_rel_type()).unwrap();
@@ -36,6 +36,7 @@ fn committed_heap_pages_are_checksummed_and_the_journal_is_sealed() {
             .insert_tuple("TEST", tuple! { id: id, name: format!("n{id}") })
             .unwrap();
     }
+    engine.checkpoint().unwrap();
     drop(engine);
 
     let mut heap = provider.open_device("TEST.heap").unwrap();
@@ -44,7 +45,7 @@ fn committed_heap_pages_are_checksummed_and_the_journal_is_sealed() {
         heap.read_page(page_id, &mut page).unwrap();
         assert!(page_image_is_intact(&page), "page {page_id}");
     }
-    // Every commit flushed the heap, so no before-image is still live.
+    // The checkpoint flushed the heap, so no before-image is still live.
     let mut journal = provider
         .open_device(&heap_journal_device("TEST.heap"))
         .unwrap();
@@ -64,6 +65,7 @@ fn a_corrupt_heap_page_fails_loudly() {
     engine
         .insert_tuple("TEST", tuple! { id: 2i64, name: "Bob" })
         .unwrap();
+    engine.checkpoint().unwrap();
     drop(engine);
 
     let mut heap = provider.open_device("TEST.heap").unwrap();

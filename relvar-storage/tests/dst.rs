@@ -109,6 +109,26 @@ fn relation_of(values: &Ids) -> Relation {
     relation
 }
 
+/// Deletes `id` from `relvar`, whose value after that is `after`: by
+/// storing the new value, or by the change alone.
+fn remove(
+    engine: &mut Engine,
+    relvar: &str,
+    id: i64,
+    after: &Relation,
+    by_change: bool,
+) -> Result<(), relvar_core::storage_engine::StorageError> {
+    if by_change {
+        engine.apply_changes(
+            relvar,
+            &relation_of(&Ids::from([id])),
+            &relation_of(&Ids::new()),
+        )
+    } else {
+        engine.store_relation(relvar, after)
+    }
+}
+
 /// How one seed's machine misbehaves.
 #[derive(Debug, Clone, Copy)]
 enum Profile {
@@ -189,6 +209,9 @@ struct Sim {
     world: SimWorld,
     engine: Option<Engine>,
     policy: AutoCheckpoint,
+    /// Whether heaps keep almost no changed page in memory, so that pages of
+    /// live transactions reach the disk all the time.
+    eager_write_back: bool,
     /// The committed database.
     committed: Db,
     slots: [Option<Live>; SLOTS],
@@ -228,12 +251,14 @@ impl Sim {
                 NonZeroU64::new(1 + rng.below(64 * 1024)).expect("positive"),
             ),
         };
+        let eager_write_back = rng.below(2) == 0;
         let mut sim = Self {
             seed,
             rng,
             world,
             engine: None,
             policy,
+            eager_write_back,
             committed: Db::new(),
             slots: [None, None, None],
             uncertain: None,
@@ -245,6 +270,9 @@ impl Sim {
         sim.world.set_faults_enabled(false);
         let mut engine = PersistentEngine::open_on(sim.world.provider()).expect("open");
         engine.set_auto_checkpoint(policy);
+        if eager_write_back {
+            engine.set_heap_write_back_threshold(1);
+        }
         for name in FIXED {
             engine.create_relation(name, heading()).expect("create");
             sim.committed.insert(name.to_string(), Ids::new());
@@ -252,7 +280,7 @@ impl Sim {
         sim.engine = Some(engine);
         sim.world.set_faults_enabled(true);
         sim.note(format!(
-            "profile {:?}, policy {policy:?}",
+            "profile {:?}, policy {policy:?}, eager write-back {eager_write_back}",
             Profile::of(seed)
         ));
         sim
@@ -439,7 +467,10 @@ impl Sim {
         self.note(format!("  slot {slot} delete {name} {id}"));
         let target = name.clone();
         let value = relation_of(&kept);
-        match self.in_txn(slot, "delete", |e| e.store_relation(&target, &value)) {
+        let by_change = self.rng.below(2) == 0;
+        match self.in_txn(slot, "delete", |e| {
+            remove(e, &target, id, &value, by_change)
+        }) {
             Outcome::Ok(()) => {
                 if let Some(live) = &mut self.slots[slot] {
                     live.view.insert(name, kept);
@@ -547,7 +578,10 @@ impl Sim {
         let target = name.clone();
         let value = relation_of(&after[&name]);
         let outcome = if delete {
-            self.call("autocommit delete", |e| e.store_relation(&target, &value))
+            let by_change = self.rng.below(2) == 0;
+            self.call("autocommit delete", |e| {
+                remove(e, &target, id, &value, by_change)
+            })
         } else {
             self.call("autocommit insert", |e| {
                 e.insert_tuple(&target, tuple! { id: id })
@@ -661,6 +695,9 @@ impl Sim {
             match PersistentEngine::open_on(self.world.provider()) {
                 Ok(mut engine) => {
                     engine.set_auto_checkpoint(self.policy);
+                    if self.eager_write_back {
+                        engine.set_heap_write_back_threshold(1);
+                    }
                     self.engine = Some(engine);
                     if attempt > 0 {
                         self.steps.recoveries_under_faults += 1;

@@ -273,12 +273,15 @@ impl<D: BlockDevice> HeapFile<D> {
         }
     }
 
-    /// Removes a reclaimed version slot from the index (when built).
+    /// Removes a reclaimed version slot from the index (when built), and
+    /// lets inserts look for room outside the hint page again.
     ///
     /// `tuple_bytes` are the slot's serialized tuple, read before the slot
     /// is freed. If they do not decode, the index can no longer locate the
     /// entry and is discarded instead.
     pub(super) fn key_index_note_remove(&mut self, tuple_bytes: &[u8], tuple_id: TupleId) {
+        // A page has room again.
+        self.full_for = usize::MAX;
         let KeyIndexState::Built(index) = &mut self.key_index else {
             return;
         };
@@ -320,7 +323,7 @@ impl<D: BlockDevice> HeapFile<D> {
 
     /// Visits every live version slot of the heap (any `xmin`/`xmax`) with
     /// its address, version metadata and tuple value.
-    fn for_each_live_version(
+    pub(super) fn for_each_live_version(
         &mut self,
         version_pool: &mut VersionPool,
         visit: &mut dyn FnMut(TupleId, VersionMetadata, Tuple),
@@ -380,6 +383,38 @@ impl<D: BlockDevice> HeapFile<D> {
         tuple: &Tuple,
         version_pool: &mut VersionPool,
     ) -> Result<Vec<VersionMetadata>, HeapError> {
+        let versions = self.version_slots_of(tuple, version_pool)?;
+        Ok(versions.into_iter().map(|(_, version)| version).collect())
+    }
+
+    /// Whether finding the versions of `count` tuples is cheaper with one
+    /// scan of the heap than with one [`version_slots_of`] lookup each: when
+    /// lookups scan the heap themselves, or when the tuples are a large part
+    /// of the relation (a lookup decodes a page's slot directory for one
+    /// tuple, a scan for all of its tuples).
+    ///
+    /// [`version_slots_of`]: Self::version_slots_of
+    pub(crate) fn prefers_scan(&self, count: usize) -> bool {
+        match &self.key_index {
+            KeyIndexState::Built(index) => count > index.len() / 4,
+            // Building the index is one scan, and later lookups reuse it.
+            KeyIndexState::Unbuilt => false,
+            KeyIndexState::Overflow => count > 1,
+        }
+    }
+
+    /// [`versions_of`](Self::versions_of) with the internal address of each
+    /// version. The address never leaves the storage layer (TTM
+    /// Proscription 6).
+    ///
+    /// # Errors
+    ///
+    /// As [`versions_of`](Self::versions_of).
+    pub(crate) fn version_slots_of(
+        &mut self,
+        tuple: &Tuple,
+        version_pool: &mut VersionPool,
+    ) -> Result<Vec<(TupleId, VersionMetadata)>, HeapError> {
         if matches!(self.key_index, KeyIndexState::Unbuilt) {
             self.build_key_index(version_pool)?;
         }
@@ -395,9 +430,9 @@ impl<D: BlockDevice> HeapFile<D> {
         };
         let Some((digest, candidates)) = lookup else {
             // Over capacity: scan the heap.
-            self.for_each_live_version(version_pool, &mut |_, metadata, candidate| {
+            self.for_each_live_version(version_pool, &mut |tuple_id, metadata, candidate| {
                 if candidate == *tuple {
-                    versions.push(metadata);
+                    versions.push((tuple_id, metadata));
                 }
             })?;
             return Ok(versions);
@@ -428,10 +463,11 @@ impl<D: BlockDevice> HeapFile<D> {
             let bytes = slot_bytes(page.data(), entry.offset, entry.length)?;
             let candidate: Tuple = super::deserialize_bounded(bytes)?;
             if candidate == *tuple {
-                versions.push(VersionMetadata {
+                let metadata = VersionMetadata {
                     xmin: entry.xmin,
                     xmax: entry.xmax,
-                });
+                };
+                versions.push((tuple_id, metadata));
             } else if let KeyIndexState::Built(index) = &self.key_index {
                 // Same digest, different tuple: a collision, or a slot that
                 // was reused without the index noticing.

@@ -148,14 +148,13 @@ impl Relation {
     /// let result = all.difference_into(&subset).unwrap();
     /// assert_eq!(result.cardinality(), 1);
     /// ```
-    pub fn difference_into(mut self, other: &Relation) -> Result<Self, DifferenceError> {
+    pub fn difference_into(self, other: &Relation) -> Result<Self, DifferenceError> {
         // Check type compatibility
         if self.relation_type() != other.relation_type() {
             return Err(DifferenceError);
         }
 
-        self.body.retain(|tuple| !other.contains(tuple));
-        Ok(self)
+        Ok(self.restrict_into(|tuple| !other.contains(tuple)))
     }
 
     /// Alias for [`difference_into`](Self::difference_into) with SQL-style naming.

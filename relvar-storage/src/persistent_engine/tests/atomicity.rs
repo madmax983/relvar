@@ -149,12 +149,7 @@ fn test_recovery_clears_uncommitted_delete_marks() {
         .store_relation("PEOPLE", &Relation::new(test_rel_type()))
         .unwrap();
     // Force the delete marks to the heap file, then crash before commit.
-    engine
-        .storage_manager
-        .write()
-        .unwrap()
-        .flush_heap_files()
-        .unwrap();
+    force_heaps_to_disk(&mut engine);
     assert!(
         heap_version_slots(dir.path(), "PEOPLE")
             .iter()
@@ -180,12 +175,7 @@ fn test_recovery_removes_uncommitted_inserts_physically() {
     engine
         .insert_tuple("PEOPLE", tuple! { id: 3i64, name: "Carol" })
         .unwrap();
-    engine
-        .storage_manager
-        .write()
-        .unwrap()
-        .flush_heap_files()
-        .unwrap();
+    force_heaps_to_disk(&mut engine);
     assert_eq!(heap_version_slots(dir.path(), "PEOPLE").len(), 3);
     drop(engine);
 
@@ -231,6 +221,7 @@ fn test_gc_reclaims_deleted_versions_once_no_snapshot_can_see_them() {
     let (dir, mut engine) = setup();
 
     engine.store_relation("PEOPLE", &only_alice()).unwrap();
+    force_heaps_to_disk(&mut engine);
     assert_eq!(heap_version_slots(dir.path(), "PEOPLE").len(), 2);
 
     engine.checkpoint().unwrap();

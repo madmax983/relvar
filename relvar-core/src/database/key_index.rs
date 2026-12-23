@@ -14,10 +14,9 @@
 //!   [`Database::delete`](crate::database::Database::delete),
 //!   [`Database::update`](crate::database::Database::update)),
 //! - cleared on [`Database::drop_relvar`](crate::database::Database::drop_relvar),
-//! - snapshotted and restored across transactions
-//!   ([`Database::begin`](crate::database::Database::begin),
-//!   [`Database::rollback`](crate::database::Database::rollback)).
-//!
+//! - put back when a transaction rolls back
+//!   ([`Database::rollback`](crate::database::Database::rollback)), from an
+//!   undo log of the transaction's changes to it (ADR 0012),
 //! - dropped for a relation whenever a write to it fails part way or
 //!   cannot be undone, so it is rebuilt from storage on next use.
 //!
@@ -47,6 +46,7 @@ use crate::constraints::{
     ConstraintManager, ConstraintManagerError, ForeignKey, KeyConstraintError,
 };
 use crate::database::Database;
+use crate::database::dml::RelationChange;
 use crate::error::DatabaseError;
 use crate::storage_engine::StorageEngine;
 use crate::values::{Relation, ScalarValue, Tuple};
@@ -77,8 +77,32 @@ pub(crate) struct RelationIndex {
 /// relation, as a set.
 #[derive(Debug, Clone)]
 pub(crate) struct IndexedList {
+    pub(crate) kind: ListKind,
     pub(crate) attributes: Vec<String>,
     pub(crate) values: HashSet<Vec<ScalarValue>>,
+}
+
+/// What an index list is kept for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ListKind {
+    /// The primary key: each value belongs to exactly one tuple.
+    PrimaryKey,
+    /// A candidate key: each value belongs to exactly one tuple.
+    CandidateKey,
+    /// The referencing values of a foreign key, which several tuples may
+    /// share.
+    Reference,
+}
+
+/// What one statement changes in one index list: `removed` are values the
+/// list holds and no tuple has after the statement, `added` are values it
+/// does not hold and some tuple has after it. Applying it to the list for
+/// the old value gives the list for the new one
+/// (`verify/verus/key_index_delta.rs`, `theorem_delta_exact`).
+#[derive(Debug, Default)]
+pub(crate) struct ListDelta {
+    removed: Vec<Vec<ScalarValue>>,
+    added: Vec<Vec<ScalarValue>>,
 }
 
 impl RelationIndex {
@@ -230,14 +254,37 @@ pub(crate) fn reference_attribute_lists(
 fn index_attribute_lists<E: StorageEngine>(
     db: &Database<E>,
     relation_name: &str,
-) -> Vec<Vec<String>> {
-    let mut lists: Vec<Vec<String>> = key_attribute_lists(db, relation_name)
+) -> Vec<(ListKind, Vec<String>)> {
+    let mut lists: Vec<(ListKind, Vec<String>)> = key_attribute_lists(db, relation_name)
         .unwrap_or_default()
         .into_iter()
-        .map(|(_, attributes)| attributes)
+        .map(|(is_primary, attributes)| {
+            let kind = if is_primary {
+                ListKind::PrimaryKey
+            } else {
+                ListKind::CandidateKey
+            };
+            (kind, attributes)
+        })
         .collect();
-    lists.extend(reference_attribute_lists(&db.constraints, relation_name));
+    lists.extend(
+        reference_attribute_lists(&db.constraints, relation_name)
+            .into_iter()
+            .map(|attributes| (ListKind::Reference, attributes)),
+    );
     lists
+}
+
+/// The distinct `attributes` values of `relation`'s tuples.
+pub(crate) fn key_values_of(
+    attributes: &[String],
+    relation: &Relation,
+) -> Result<HashSet<Vec<ScalarValue>>, DatabaseError> {
+    let mut values = HashSet::with_capacity(relation.cardinality());
+    for tuple in relation.tuples() {
+        values.insert(extract_key_values(attributes, tuple).map_err(key_extraction_error)?);
+    }
+    Ok(values)
 }
 
 /// Map a key-extraction failure the same way
@@ -256,8 +303,7 @@ impl<E: StorageEngine> Database<E> {
     pub(crate) fn rebuild_key_index(&mut self, relation_name: &str) -> Result<(), DatabaseError> {
         if index_attribute_lists(self, relation_name).is_empty() {
             // Nothing to index: skip the load.
-            self.key_index
-                .insert(relation_name.to_string(), RelationIndex::default());
+            self.set_relation_index(relation_name, Some(RelationIndex::default()));
             return Ok(());
         }
         let relation = self.engine.load_relation(relation_name)?;
@@ -266,8 +312,7 @@ impl<E: StorageEngine> Database<E> {
 
     /// Rebuild the key index entries for a relation from an in-hand copy.
     ///
-    /// Used after [`delete`](Database::delete)/[`update`](Database::update),
-    /// which already hold the post-write relation and would otherwise pay
+    /// For callers that already hold the relation and would otherwise pay
     /// for a redundant load.
     pub(crate) fn rebuild_key_index_from(
         &mut self,
@@ -276,16 +321,95 @@ impl<E: StorageEngine> Database<E> {
     ) -> Result<(), DatabaseError> {
         self.remove_key_index(relation_name);
         let mut index = RelationIndex::default();
-        for attributes in index_attribute_lists(self, relation_name) {
-            let mut values = HashSet::with_capacity(relation.cardinality());
-            for tuple in relation.tuples() {
-                values
-                    .insert(extract_key_values(&attributes, tuple).map_err(key_extraction_error)?);
-            }
-            index.lists.push(IndexedList { attributes, values });
+        for (kind, attributes) in index_attribute_lists(self, relation_name) {
+            let values = key_values_of(&attributes, relation)?;
+            index.lists.push(IndexedList {
+                kind,
+                attributes,
+                values,
+            });
         }
-        self.key_index.insert(relation_name.to_string(), index);
+        self.set_relation_index(relation_name, Some(index));
         Ok(())
+    }
+
+    /// Replaces the relation's whole index (`None` drops it), recording the
+    /// old one if a transaction may have to restore it.
+    fn set_relation_index(&mut self, relation_name: &str, index: Option<RelationIndex>) {
+        let before = match index {
+            Some(index) => self.key_index.insert(relation_name.to_string(), index),
+            None => self.key_index.remove(relation_name),
+        };
+        if let Some(undo) = &mut self.key_index_undo {
+            undo.note_whole(relation_name, before);
+        }
+    }
+
+    /// What replacing `current`, the relation's value, by `current` without
+    /// `change.removed` and with `change.added` does to each of the
+    /// relation's index lists, in order. Building the index first if it is
+    /// absent is the caller's job.
+    ///
+    /// # Performance
+    ///
+    /// O(changed tuples), plus one pass over `current` for each foreign key
+    /// whose referencing value left some tuple: another tuple may still
+    /// have it.
+    pub(crate) fn key_index_delta(
+        &self,
+        relation_name: &str,
+        current: &Relation,
+        change: &RelationChange,
+    ) -> Result<Vec<ListDelta>, DatabaseError> {
+        let Some(index) = self.key_index.get(relation_name) else {
+            return Ok(Vec::new());
+        };
+        let mut deltas = Vec::with_capacity(index.lists.len());
+        for list in &index.lists {
+            let added = key_values_of(&list.attributes, &change.added)?;
+            let mut removed = key_values_of(&list.attributes, &change.removed)?;
+            removed.retain(|values| !added.contains(values));
+            if list.kind == ListKind::Reference && !removed.is_empty() {
+                for tuple in current.tuples() {
+                    if removed.is_empty() {
+                        break;
+                    }
+                    let values = extract_key_values(&list.attributes, tuple)
+                        .map_err(key_extraction_error)?;
+                    if removed.contains(&values) && !change.removed.contains(tuple) {
+                        removed.remove(&values);
+                    }
+                }
+            }
+            deltas.push(ListDelta {
+                removed: removed.into_iter().collect(),
+                added: added
+                    .into_iter()
+                    .filter(|values| !list.values.contains(values))
+                    .collect(),
+            });
+        }
+        Ok(deltas)
+    }
+
+    /// Applies a [`key_index_delta`](Self::key_index_delta) once the write
+    /// it was computed for has taken effect.
+    pub(crate) fn apply_key_index_delta(&mut self, relation_name: &str, deltas: Vec<ListDelta>) {
+        let Some(index) = self.key_index.get_mut(relation_name) else {
+            return;
+        };
+        for (position, (list, delta)) in index.lists.iter_mut().zip(deltas).enumerate() {
+            for values in &delta.removed {
+                list.values.remove(values);
+            }
+            match &mut self.key_index_undo {
+                Some(undo) => {
+                    list.values.extend(delta.added.iter().cloned());
+                    undo.note_values(relation_name, position, delta.removed, delta.added);
+                }
+                None => list.values.extend(delta.added),
+            }
+        }
     }
 
     /// Ensure index entries exist for every key and every reference list of
@@ -391,19 +515,49 @@ impl<E: StorageEngine> Database<E> {
         let Some(index) = self.key_index.get_mut(relation_name) else {
             return;
         };
+        let mut undone: Vec<Vec<Vec<ScalarValue>>> = Vec::new();
+        if self.key_index_undo.is_some() {
+            undone.resize_with(index.lists.len(), Vec::new);
+        }
+        let mut aligned = true;
         for values in staged {
             if values.len() != index.lists.len() {
-                self.key_index.remove(relation_name);
-                return;
+                aligned = false;
+                break;
             }
-            for (list, values) in index.lists.iter_mut().zip(values) {
-                list.values.insert(values);
+            for (position, (list, values)) in index.lists.iter_mut().zip(values).enumerate() {
+                match undone.get_mut(position) {
+                    Some(undone) => {
+                        if list.values.insert(values.clone()) {
+                            undone.push(values);
+                        }
+                    }
+                    None => {
+                        list.values.insert(values);
+                    }
+                }
             }
+        }
+        if let Some(undo) = &mut self.key_index_undo {
+            for (position, added) in undone.into_iter().enumerate() {
+                undo.note_values(relation_name, position, Vec::new(), added);
+            }
+        }
+        if !aligned {
+            self.remove_key_index(relation_name);
         }
     }
 
     /// Drop all key index entries for a relation.
     pub(crate) fn remove_key_index(&mut self, relation_name: &str) {
-        self.key_index.remove(relation_name);
+        self.set_relation_index(relation_name, None);
+    }
+
+    /// Puts the key index back to its state at the start of the
+    /// transaction that is ending without effect.
+    pub(crate) fn restore_key_index(&mut self) {
+        if let Some(undo) = self.key_index_undo.take() {
+            undo.undo(&mut self.key_index);
+        }
     }
 }

@@ -29,3 +29,6 @@ pub mod fk_probe;
 pub mod fk_reference;
 pub mod sim_disk;
 pub mod page_journal;
+pub mod redo;
+pub mod delta_check;
+pub mod key_index_delta;

@@ -60,7 +60,7 @@ struct PreparedForeignKey<'a> {
 /// attribute that maps to the key's `j`-th attribute. Building the probe in
 /// that order makes membership in the entry equivalent to "some referenced
 /// tuple matches" (`verify/verus/fk_probe.rs`).
-struct IndexedForeignKey<'a> {
+pub(crate) struct IndexedForeignKey<'a> {
     probe_attributes: Vec<&'a String>,
     referenced_keys: &'a HashSet<Vec<ScalarValue>>,
 }
@@ -69,7 +69,7 @@ impl IndexedForeignKey<'_> {
     /// `Ok(true)` when `tuple` references no existing key value. Same
     /// missing-attribute error as
     /// [`ForeignKey::would_violate_against_set`].
-    fn would_violate(&self, tuple: &Tuple) -> Result<bool, ConstraintManagerError> {
+    pub(crate) fn would_violate(&self, tuple: &Tuple) -> Result<bool, ConstraintManagerError> {
         let value_of = |attribute: &String| {
             tuple.get(attribute).ok_or_else(|| {
                 ConstraintManagerError::ForeignKeyViolation(
@@ -117,7 +117,7 @@ impl ForeignKeyCheck<'_> {
 /// `None` when the referenced relvar has no declared key equal (as a set)
 /// to the foreign key's referenced attributes, or when the index has no
 /// entry for it; the caller then falls back to loading the relation.
-fn indexed_foreign_key<'a, E: StorageEngine>(
+pub(crate) fn indexed_foreign_key<'a, E: StorageEngine>(
     db: &'a Database<E>,
     fk: &'a ForeignKey,
 ) -> Option<IndexedForeignKey<'a>> {

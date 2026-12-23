@@ -154,14 +154,13 @@ impl Relation {
     /// let result = r1.intersect_into(&r2).unwrap();
     /// assert_eq!(result.cardinality(), 1);
     /// ```
-    pub fn intersect_into(mut self, other: &Relation) -> Result<Self, IntersectError> {
+    pub fn intersect_into(self, other: &Relation) -> Result<Self, IntersectError> {
         // Check type compatibility
         if self.relation_type() != other.relation_type() {
             return Err(IntersectError);
         }
 
-        self.body.retain(|tuple| other.contains(tuple));
-        Ok(self)
+        Ok(self.restrict_into(|tuple| other.contains(tuple)))
     }
 }
 

@@ -83,16 +83,19 @@ pub(crate) mod virtual_relvar;
 mod assertions;
 mod assignment;
 pub use assignment::Assignment;
+mod change_check;
 mod data;
 mod golden_rule;
 mod insert_plan;
 mod integrity;
 mod key_index;
+mod key_index_undo;
 mod schema;
 mod statement;
 mod transaction;
 
 use self::key_index::KeyIndex;
+use self::key_index_undo::KeyIndexUndo;
 
 use self::virtual_relvar::VirtualRelvarDefinition;
 
@@ -161,9 +164,10 @@ pub struct Database<E: StorageEngine> {
     /// lists, to the set of those values present in the relation. Maintained on every write path; see the
     /// [`key_index`](self::key_index) module.
     pub(crate) key_index: KeyIndex,
-    /// Snapshot of [`key_index`](Self::key_index) taken at
-    /// [`begin`](Self::begin), restored on [`rollback`](Self::rollback).
-    pub(crate) key_index_snapshot: Option<KeyIndex>,
+    /// How to undo the active transaction's changes to
+    /// [`key_index`](Self::key_index): started by [`begin`](Self::begin),
+    /// applied by [`rollback`](Self::rollback). `None` outside a transaction.
+    pub(crate) key_index_undo: Option<KeyIndexUndo>,
     /// Virtual relvars defined by expressions.
     pub(crate) virtual_relvars: HashMap<String, VirtualRelvarDefinition<E>>,
     /// Database assertions (cross-relvar predicates over the whole database state).
@@ -244,7 +248,7 @@ impl<E: StorageEngine> Database<E> {
             transaction_snapshot: None,
             transaction_isolation: None,
             key_index: HashMap::new(),
-            key_index_snapshot: None,
+            key_index_undo: None,
             virtual_relvars: HashMap::new(),
             assertions: Vec::new(),
             evaluating_assertions: false,

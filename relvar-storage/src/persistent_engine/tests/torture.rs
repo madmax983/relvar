@@ -17,6 +17,9 @@
 //! contract: the engine ends it as committed, and its Commit record
 //! becomes durable with the next successful WAL flush. Until then the
 //! model accepts either outcome after a crash.
+//!
+//! A commit leaves the changed heap pages in memory (ADR 0011), so every
+//! reopen also tests redo.
 
 use super::common::*;
 use crate::persistent_engine::*;
@@ -126,7 +129,6 @@ struct Stats {
     crashes_after_heap_flush: usize,
     failed_statements: usize,
     partially_applied_failures: usize,
-    failed_begins: usize,
     reader_checks: usize,
     checkpoints: usize,
 }
@@ -221,7 +223,6 @@ fn run_schedule(seed: u64, rounds: usize, dir: &Path, stats: &mut Stats) {
                     .begin_transaction_with_isolation(IsolationLevel::RepeatableRead)
                     .unwrap();
                 engine.suspend_transaction().unwrap();
-                uncertain = None; // begin flushed the WAL: resolved
                 stats.reader_checks += 1;
                 Some((snapshot, committed.clone()))
             } else {
@@ -229,15 +230,7 @@ fn run_schedule(seed: u64, rounds: usize, dir: &Path, stats: &mut Stats) {
             };
 
             let _ = maybe_inject(&mut engine, &mut rng, 15);
-            let Ok(snapshot) = engine.begin_transaction() else {
-                stats.failed_begins += 1;
-                disarm(&mut engine);
-                assert_eq!(committed_state(&engine), committed);
-                continue;
-            };
-            // Begin's flush succeeded: any earlier uncertain commit's
-            // record is durable now.
-            uncertain = None;
+            let snapshot = engine.begin_transaction().unwrap();
             let txn_id = snapshot.txn_id;
             let mut working = committed.clone();
 
@@ -271,12 +264,8 @@ fn run_schedule(seed: u64, rounds: usize, dir: &Path, stats: &mut Stats) {
                 if rng.chance(50) {
                     stats.crashes_after_heap_flush += 1;
                     // Force the uncommitted heap pages to disk first.
-                    engine
-                        .storage_manager
-                        .write()
-                        .unwrap()
-                        .flush_heap_files()
-                        .unwrap();
+                    uncertain = None;
+                    force_heaps_to_disk(&mut engine);
                 }
                 break; // drop the engine with the transaction open
             }
@@ -293,7 +282,9 @@ fn run_schedule(seed: u64, rounds: usize, dir: &Path, stats: &mut Stats) {
                     }
                     Err(error) if error.to_string().contains("outcome uncertain") => {
                         stats.uncertain_commits += 1;
-                        uncertain = Some((committed.clone(), working.clone()));
+                        // Commits not flushed yet become durable together.
+                        let before = uncertain.take().map_or(committed, |(before, _)| before);
+                        uncertain = Some((before, working.clone()));
                         committed = working;
                     }
                     Err(_) => stats.failed_commits += 1,
@@ -312,6 +303,10 @@ fn run_schedule(seed: u64, rounds: usize, dir: &Path, stats: &mut Stats) {
                         .unwrap();
                 }
                 disarm(&mut engine);
+            }
+            if engine.wal.is_buffer_empty() {
+                // Every record so far is durable, an uncertain Commit too.
+                uncertain = None;
             }
             assert!(!engine.txn_pool.is_live(txn_id));
             assert_eq!(
@@ -378,7 +373,6 @@ fn test_crash_consistency_torture() {
         stats.crashes_after_heap_flush,
         stats.failed_statements,
         stats.partially_applied_failures,
-        stats.failed_begins,
         stats.reader_checks,
         stats.checkpoints,
     ];

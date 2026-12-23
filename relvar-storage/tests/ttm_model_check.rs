@@ -409,7 +409,14 @@ fn run(
                 let kept = current.restrict(|tuple| {
                     tuple.get("id") != Some(&relvar_core::values::ScalarValue::Int(v))
                 });
-                e.store_relation(RELVAR, &kept).map_err(|e| e.to_string())
+                // Both ways to write a change must behave alike.
+                if v % 2 == 0 {
+                    return e.store_relation(RELVAR, &kept).map_err(|e| e.to_string());
+                }
+                let removed = current.difference(&kept).map_err(|e| e.to_string())?;
+                let added = Relation::new(current.relation_type().clone());
+                e.apply_changes(RELVAR, &removed, &added)
+                    .map_err(|e| e.to_string())
             })
         }
         Action::Commit(t) => {

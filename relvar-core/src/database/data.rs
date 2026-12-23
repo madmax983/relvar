@@ -1,11 +1,10 @@
 //! Database Data Manipulation (DML) and Query operations.
 
-use super::dml::{compute_relation_after_delete, compute_relation_after_update};
+use super::dml::{RelationChange, change_of_delete, change_of_update};
 use super::insert_plan::{InsertContentPlan, InsertKeyPlan};
 use super::key_index::StagedKeyValues;
 use crate::collections::HashSet;
 use crate::database::Database;
-use crate::database::golden_rule::ForeignKeyScope;
 use crate::error::DatabaseError;
 use crate::storage_engine::StorageEngine;
 use crate::values::{Relation, ScalarValue, Tuple};
@@ -158,38 +157,33 @@ impl<E: StorageEngine> Database<E> {
             )?);
         }
 
+        let relation_type = self
+            .engine
+            .get_relation_metadata(relation_name)?
+            .relation_type;
+        let nothing = Relation::new(relation_type.clone());
+        // Validated above: every tuple conforms to the heading.
+        let batch = Relation::from_tuples_unchecked(relation_type, tuples);
+
         // Guard the batch. Outside a user transaction the whole batch runs
-        // inside a single engine transaction (each per-tuple insert joins it
-        // as the ambient transaction via `ensure_transaction`): the
-        // autocommit path would otherwise pay a full durable begin/commit,
-        // two WAL flushes, per tuple, and the batch stays atomic — any write
-        // failure or assertion violation rolls it back. Inside a user
-        // transaction the writes join that transaction; with assertions
-        // registered the pre-batch value is kept so a violation undoes just
-        // this statement.
+        // inside a single engine transaction: any write failure or assertion
+        // violation rolls it back. Inside a user transaction the writes join
+        // that transaction; with assertions registered the pre-batch value
+        // is kept so a violation undoes just this statement.
         let atomic = !self.in_transaction;
         let guard = self.begin_statement_guard(&[relation_name], atomic)?;
 
-        // All validation passed: write the batch, restoring the pre-batch
-        // state if any write fails.
-        let mut write_error: Option<DatabaseError> = None;
-        for tuple in tuples {
-            if let Err(op_error) = self.engine.insert_tuple(relation_name, tuple) {
-                write_error = Some(op_error.into());
-                break;
-            }
-        }
-        if let Some(error) = write_error {
-            // Inside a user transaction without assertions the batch is
-            // unguarded, so the tuples written before the failure stay; and
-            // a best-effort undo may fail. Either way the key index no
-            // longer describes storage: drop the relation's entries so they
-            // are rebuilt on next use.
+        // All validation passed: write the batch as one change, restoring
+        // the pre-batch state if it fails.
+        if let Err(write_error) = self.engine.apply_changes(relation_name, &nothing, &batch) {
+            // A best-effort undo may fail, so the key index may no longer
+            // describe storage: drop the relation's entries so they are
+            // rebuilt on next use.
             self.remove_key_index(relation_name);
             // Best-effort undo; the original write error is what the caller
             // sees.
             let _ = self.abort_statement(guard);
-            return Err(error);
+            return Err(write_error.into());
         }
 
         // Enforce database assertions against the post-batch state, undoing
@@ -268,9 +262,11 @@ impl<E: StorageEngine> Database<E> {
     ///
     /// # Performance
     ///
-    /// This operation scans the entire relation to evaluate the predicate.
-    /// It then constructs a new relation containing the remaining tuples.
-    /// Complexity is O(N) where N is the relation size.
+    /// The predicate is an arbitrary function, so the relation is scanned
+    /// once to find the matching tuples: O(N) in its cardinality. Checking,
+    /// writing and indexing the change then cost O(K) in the number of
+    /// deleted tuples, except that a foreign key from the relation to itself
+    /// is checked against the whole new value.
     ///
     /// # Examples
     ///
@@ -320,45 +316,10 @@ impl<E: StorageEngine> Database<E> {
         self.ensure_complete()?;
         self.ensure_not_virtual(relation_name)?;
 
-        // Load current relation
-        let current_relation = self.query(relation_name)?;
-
-        // Filter out tuples to delete
-        let (new_relation, delete_count) =
-            compute_relation_after_delete(current_relation, predicate)?;
-
-        // Golden Rule: validate the candidate post-delete state. Removing
-        // tuples cannot break the relvar's own keys, type or CHECK
-        // constraints, nor its own references to other relvars; it can only
-        // orphan tuples that reference it -- including its own tuples, via a
-        // self-referencing foreign key, which must be checked against the
-        // new value on both sides.
-        self.warm_referencing_entries(&[relation_name]);
-        self.validate_foreign_keys_for_changes(
-            &[(relation_name, &new_relation)],
-            ForeignKeyScope::ReferencedOnly,
-        )?;
-
-        // Guard the delete so it can be undone if a database assertion is
-        // violated (no-op when no assertions are registered).
-        let guard = self.begin_statement_guard(&[relation_name], false)?;
-
-        // Store the new relation, restoring the pre-delete state if it fails.
-        if let Err(op_error) = self.engine.store_relation(relation_name, &new_relation) {
-            self.remove_key_index(relation_name);
-            self.abort_statement(guard)?;
-            return Err(op_error.into());
-        }
-
-        // Enforce database assertions against the post-delete state,
-        // undoing the delete on violation.
-        self.finish_statement(guard, &[relation_name])?;
-
-        // Rebuild this relation's key index entries from the post-delete
-        // state (#23). Deferred until the delete is committed so a rollback
-        // cannot leave the index reflecting a state that never happened.
-        // The relation is already in hand, so no reload is needed.
-        self.rebuild_key_index_from(relation_name, &new_relation)?;
+        let current = self.query(relation_name)?;
+        let change = change_of_delete(&current, predicate);
+        let delete_count = change.removed.cardinality();
+        self.write_change(relation_name, current, &change)?;
         Ok(delete_count)
     }
 
@@ -380,10 +341,13 @@ impl<E: StorageEngine> Database<E> {
     ///
     /// # Performance
     ///
-    /// - **Constraint Validation:** Currently, all constraints (CHECK, Type, Foreign Key) are re-validated
-    ///   against **every tuple** in the relation after the update, not just the modified ones.
-    ///   This ensures total consistency but has O(N) complexity where N is the relation size.
-    ///   Future versions may optimize this to O(K) where K is the number of updated tuples.
+    /// The predicate is an arbitrary function, so the relation is scanned
+    /// once to find the matching tuples: O(N) in its cardinality. Checking,
+    /// writing and indexing the change then cost O(K) in the number of
+    /// updated tuples: the tuples the update leaves alone satisfied every
+    /// constraint before it and still do. Two foreign-key cases add a pass
+    /// over the relation: one from the relation to itself, and an update
+    /// that changes a referencing value.
     ///
     /// # Examples
     ///
@@ -454,48 +418,57 @@ impl<E: StorageEngine> Database<E> {
         self.ensure_complete()?;
         self.ensure_not_virtual(relation_name)?;
 
-        // Load current relation
-        let current_relation = self.query(relation_name)?;
+        let current = self.query(relation_name)?;
+        let (change, update_count) = change_of_update(&current, predicate, updater)?;
+        self.write_change(relation_name, current, &change)?;
+        Ok(update_count)
+    }
 
-        // Apply updates
-        let (new_relation, update_count) =
-            compute_relation_after_update(current_relation, predicate, updater)?;
+    // --- Helper Methods ---
 
-        // Golden Rule: validate the candidate post-update state -- the
-        // relvar's own keys, type and CHECK constraints, then every foreign
-        // key into or out of it, evaluated on the new value (for a
-        // self-referencing foreign key, on both sides).
-        self.validate_relvar_value(relation_name, &new_relation, false)?;
-        self.warm_referencing_entries(&[relation_name]);
-        self.validate_foreign_keys_for_changes(
-            &[(relation_name, &new_relation)],
-            ForeignKeyScope::All,
-        )?;
+    /// Validates `change` to `relation_name`, whose value is `current`,
+    /// writes it, and keeps the key index in step: the shared second half of
+    /// [`delete`](Self::delete) and [`update`](Self::update).
+    fn write_change(
+        &mut self,
+        relation_name: &str,
+        current: Relation,
+        change: &RelationChange,
+    ) -> Result<(), DatabaseError> {
+        // Golden Rule: the candidate post-statement state must satisfy every
+        // constraint before anything is written. The state before does, so
+        // only what the change touches is checked (ADR 0012).
+        self.warm_key_indexes_for_change(relation_name, &current, change)?;
+        self.validate_change(relation_name, &current, change)?;
+        let index_delta = self.key_index_delta(relation_name, &current, change)?;
+        // An in-memory engine shares its stored body with this value and
+        // would copy it on write while both exist.
+        drop(current);
 
-        // Guard the update so it can be undone if a database assertion is
+        // Guard the statement so it can be undone if a database assertion is
         // violated (no-op when no assertions are registered).
         let guard = self.begin_statement_guard(&[relation_name], false)?;
 
-        // Store the new relation, restoring the pre-update state if it fails.
-        if let Err(op_error) = self.engine.store_relation(relation_name, &new_relation) {
+        // Write the change, restoring the pre-statement state if it fails.
+        let written = self
+            .engine
+            .apply_changes(relation_name, &change.removed, &change.added);
+        if let Err(op_error) = written {
             self.remove_key_index(relation_name);
             self.abort_statement(guard)?;
             return Err(op_error.into());
         }
 
-        // Enforce database assertions against the post-update state,
-        // undoing the update on violation.
+        // Enforce database assertions against the post-statement state,
+        // undoing the statement on violation.
         self.finish_statement(guard, &[relation_name])?;
 
-        // Rebuild this relation's key index entries from the post-update
-        // state (#23). Deferred until the update is committed so a rollback
-        // cannot leave the index reflecting a state that never happened.
-        // The relation is already in hand, so no reload is needed.
-        self.rebuild_key_index_from(relation_name, &new_relation)?;
-        Ok(update_count)
+        // Update the key index (#23) only once the statement has taken
+        // effect, so a rollback cannot leave it reflecting a state that
+        // never happened.
+        self.apply_key_index_delta(relation_name, index_delta);
+        Ok(())
     }
-
-    // --- Helper Methods ---
 
     pub(crate) fn ensure_not_virtual(&self, relation_name: &str) -> Result<(), DatabaseError> {
         if self.virtual_relvars.contains_key(relation_name) {
