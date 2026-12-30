@@ -42,10 +42,12 @@
 
 use crate::collections::HashMap;
 use crate::types::{RelationType, ScalarType, TupleType};
+use crate::values::tuple_values::Layout;
 use crate::values::{Relation, ScalarValue, Tuple};
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::string::ToString;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use thiserror::Error;
 
@@ -148,14 +150,8 @@ impl Relation {
             build_group_result_heading(self, &grouping_attrs, attrs_to_group, rva_name)?;
 
         // 3. Compute grouped tuples
-        let result_tuples = compute_grouped_tuples(
-            self,
-            &grouping_attrs,
-            attrs_to_group,
-            &result_heading,
-            &rva_heading,
-            rva_name,
-        )?;
+        let result_tuples =
+            compute_grouped_tuples(self, &grouping_attrs, &result_heading, &rva_heading)?;
 
         // Optimization: the tuples returned by `compute_grouped_tuples` are
         // guaranteed to be valid since they were constructed with `result_heading`.
@@ -262,7 +258,7 @@ fn build_group_result_heading(
     grouping_attrs: &[String],
     attrs_to_group: &[&str],
     rva_name: &str,
-) -> Result<(TupleType, TupleType), GroupError> {
+) -> Result<(Arc<TupleType>, Arc<TupleType>), GroupError> {
     // Build result heading
     let mut result_heading = TupleType::new();
 
@@ -286,13 +282,15 @@ fn build_group_result_heading(
         rva_heading = rva_heading.with_attribute(attr.to_string(), attr_type(attr)?);
     }
 
+    let rva_heading = Arc::new(rva_heading);
+
     // Add RVA to result heading
     result_heading = result_heading.with_attribute(
         rva_name.to_string(),
-        ScalarType::Relation(Box::new(RelationType::new(rva_heading.clone()))),
+        ScalarType::Relation(Box::new(RelationType::new(Arc::clone(&rva_heading)))),
     );
 
-    Ok((result_heading, rva_heading))
+    Ok((Arc::new(result_heading), rva_heading))
 }
 
 /// # Performance
@@ -303,14 +301,13 @@ fn build_group_result_heading(
 fn group_tuples<'a>(
     relation: &'a Relation,
     grouping_attrs: &[String],
-    attrs_to_group: &[&str],
-    rva_heading_arc: alloc::sync::Arc<TupleType>,
+    rva_heading: &Arc<TupleType>,
 ) -> Result<HashMap<Vec<&'a ScalarValue>, crate::collections::HashSet<Tuple>>, GroupError> {
     let mut groups: HashMap<Vec<&'a ScalarValue>, crate::collections::HashSet<Tuple>> =
         HashMap::new();
 
-    // Pre-allocate attribute name strings
-    let attr_names: Vec<String> = attrs_to_group.iter().map(|a| a.to_string()).collect();
+    let attributes = relation.relation_type().heading().attributes();
+    let rva_layout = Layout::new(Arc::clone(rva_heading), |name| attributes.position(name));
 
     // PERF: Reusable buffer for the grouping key avoids allocating a new Vec
     // for every single tuple just to query the HashMap.
@@ -328,15 +325,8 @@ fn group_tuples<'a>(
         }
 
         // Extract grouped attributes for RVA
-        let mut rva_values = alloc::collections::BTreeMap::new();
-        for (i, &attr) in attrs_to_group.iter().enumerate() {
-            let value = tuple
-                .get(attr)
-                .ok_or_else(|| GroupError::AttributeNotFound(attr.to_string()))?;
-            rva_values.insert(attr_names[i].clone(), value.clone());
-        }
-
-        let rva_tuple = Tuple::new_unchecked(rva_heading_arc.clone(), rva_values);
+        let values = tuple.positional();
+        let rva_tuple = rva_layout.build(|&position| values[position].clone());
 
         if let Some(group) = groups.get_mut(key_buffer.as_slice()) {
             group.insert(rva_tuple);
@@ -355,35 +345,30 @@ fn group_tuples<'a>(
 fn compute_grouped_tuples(
     relation: &Relation,
     grouping_attrs: &[String],
-    attrs_to_group: &[&str],
-    result_heading: &TupleType,
-    rva_heading: &TupleType,
-    rva_name: &str,
+    result_heading: &Arc<TupleType>,
+    rva_heading: &Arc<TupleType>,
 ) -> Result<crate::collections::HashSet<Tuple>, GroupError> {
-    let rva_heading_arc = alloc::sync::Arc::new(rva_heading.clone());
-    let result_heading_arc = alloc::sync::Arc::new(result_heading.clone());
+    let groups = group_tuples(relation, grouping_attrs, rva_heading)?;
 
-    let groups = group_tuples(relation, grouping_attrs, attrs_to_group, rva_heading_arc)?;
+    // An attribute of the result is a grouping attribute, or else the RVA.
+    let layout = Layout::new(Arc::clone(result_heading), |name| {
+        Some(grouping_attrs.iter().position(|attr| attr == name))
+    });
 
     // Build result tuples
     let mut result_tuples = crate::collections::HashSet::with_capacity(groups.len());
-    let rva_relation_type = RelationType::new(rva_heading.clone());
+    let rva_relation_type = RelationType::new(Arc::clone(rva_heading));
     for (key, rva_tuples) in groups {
-        let mut values = alloc::collections::BTreeMap::new();
-
-        // Add grouping attribute values
-        for (i, attr) in grouping_attrs.iter().enumerate() {
-            values.insert(attr.clone(), (*key[i]).clone());
-        }
-
         // Create RVA relation
         // Optimization: the tuples returned by the grouping step are guaranteed to be valid
-        // since they were constructed with `rva_heading_arc`.
+        // since they were constructed with `rva_heading`.
         let rva_relation = Relation::from_body_unchecked(rva_relation_type.clone(), rva_tuples);
-        values.insert(rva_name.to_string(), ScalarValue::Relation(rva_relation));
-
-        let tuple = Tuple::new_unchecked(result_heading_arc.clone(), values);
-        result_tuples.insert(tuple);
+        // Taken once: exactly one attribute of the result is the RVA.
+        let mut rva_value = ScalarValue::Relation(rva_relation);
+        result_tuples.insert(layout.build(|source| match *source {
+            Some(i) => key[i].clone(),
+            None => core::mem::replace(&mut rva_value, ScalarValue::Bool(false)),
+        }));
     }
 
     Ok(result_tuples)
@@ -417,7 +402,7 @@ fn build_ungroup_result_heading(
     relation: &Relation,
     rva_name: &str,
     rva_relation_type: &RelationType,
-) -> Result<TupleType, UngroupError> {
+) -> Result<Arc<TupleType>, UngroupError> {
     let mut result_heading = TupleType::new();
 
     // Add non-RVA attributes
@@ -436,7 +421,7 @@ fn build_ungroup_result_heading(
         result_heading = result_heading.with_attribute(attr_name.to_string(), attr_type.clone());
     }
 
-    Ok(result_heading)
+    Ok(Arc::new(result_heading))
 }
 
 fn calculate_ungrouped_capacity(
@@ -459,11 +444,25 @@ fn calculate_ungrouped_capacity(
 fn generate_ungrouped_tuples(
     relation: &Relation,
     rva_name: &str,
-    result_heading: &TupleType,
+    result_heading: &Arc<TupleType>,
+    rva_relation_type: &RelationType,
     total_capacity: usize,
 ) -> Result<crate::collections::HashSet<Tuple>, UngroupError> {
     let mut result_tuples = crate::collections::HashSet::with_capacity(total_capacity);
-    let result_heading_arc = alloc::sync::Arc::new(result_heading.clone());
+
+    // Look inside the RVA first: one of its attributes may have the RVA's own
+    // name, which no longer names anything in the outer tuple. No other name
+    // is on both sides (`build_ungroup_result_heading`).
+    let inner = rva_relation_type.heading().attributes();
+    let outer = relation.relation_type().heading().attributes();
+    let layout = Layout::new(Arc::clone(result_heading), |name| {
+        let of_inner = |position| (true, position);
+        let of_outer = |position| (false, position);
+        inner
+            .position(name)
+            .map(of_inner)
+            .or_else(|| outer.position(name).map(of_outer))
+    });
 
     for tuple in relation.tuples() {
         let val = tuple
@@ -474,21 +473,11 @@ fn generate_ungrouped_tuples(
             _ => return Err(UngroupError::NotRelationValued(rva_name.to_string())),
         };
 
-        let mut base_values = alloc::collections::BTreeMap::new();
-        for (attr_name, val) in tuple.values().iter() {
-            if attr_name != rva_name {
-                base_values.insert(attr_name.clone(), val.clone());
-            }
-        }
-
-        let heading_arc = result_heading_arc.clone();
         for rva_tuple in rva_relation.tuples() {
-            let mut values = base_values.clone();
-            for (attr_name, val) in rva_tuple.values().iter() {
-                values.insert(attr_name.clone(), val.clone());
-            }
-            let result_tuple = Tuple::new_unchecked(heading_arc.clone(), values);
-            result_tuples.insert(result_tuple);
+            result_tuples.insert(layout.build(|&(of_inner, position)| {
+                let source = if of_inner { rva_tuple } else { tuple };
+                source.positional()[position].clone()
+            }));
         }
     }
 
@@ -498,15 +487,21 @@ fn generate_ungrouped_tuples(
 fn compute_ungrouped_tuples(
     relation: &Relation,
     rva_name: &str,
-    result_heading: &TupleType,
-    _rva_relation_type: &RelationType,
+    result_heading: &Arc<TupleType>,
+    rva_relation_type: &RelationType,
 ) -> Result<crate::collections::HashSet<Tuple>, UngroupError> {
     // Perform an initial pass to sum the cardinality of the target RVAs
     // to pre-allocate the exact needed capacity, avoiding dynamic heap reallocations.
     let total_capacity = calculate_ungrouped_capacity(relation, rva_name)?;
 
     // Generate the resulting ungrouped tuples
-    generate_ungrouped_tuples(relation, rva_name, result_heading, total_capacity)
+    generate_ungrouped_tuples(
+        relation,
+        rva_name,
+        result_heading,
+        rva_relation_type,
+        total_capacity,
+    )
 }
 
 #[cfg(test)]

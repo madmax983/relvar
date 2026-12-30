@@ -24,13 +24,12 @@ use super::page::{PAGE_SIZE, Page, PageError, PageId};
 #[cfg(feature = "std")]
 use crate::device::FileBlockDevice;
 use crate::mvcc::{MvccError, VersionPool};
-use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use relvar_core::types::RelationType;
 use relvar_core::types::TupleType;
-use relvar_core::values::{Relation, ScalarValue, Tuple};
+use relvar_core::values::{Relation, Tuple};
 // Slotted-page types, wire formats, and codecs live in the no_std storage
 // core; the heap file only adds tuple serde and page-management policy.
 // (Private `use` items are visible to the child test modules via `::*`.)
@@ -49,6 +48,7 @@ use relvar_storage_core::slotted::{
 use relvar_storage_core::slotted::{
     PAGE_FORMAT_VERSION, decode_versioned_page, encode_slotted_page, encode_versioned_page,
 };
+use serde::de::DeserializeSeed;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "std")]
 use std::path::Path;
@@ -70,8 +70,8 @@ where
 ///
 /// A stored tuple is the postcard encoding of `Tuple`: its heading
 /// (`TupleType`) followed by its values. Every tuple of a relvar normally has
-/// the same heading, so decoding it again for each tuple (a `BTreeMap` with a
-/// `String` per attribute, wrapped in a new `Arc`) and freeing it afterwards
+/// the same heading, so decoding it again for each tuple (a `String` per
+/// attribute, wrapped in a new `Arc`) and freeing it afterwards
 /// was about 28% of a scan's instructions (issue #1248).
 ///
 /// The cache keeps the encoded bytes of the last heading it decoded and the
@@ -80,11 +80,10 @@ where
 /// deterministically), so only the values are decoded and the tuple shares the
 /// cached `Arc`. Any other record is decoded in full and replaces the cache.
 ///
-/// Every tuple is still built with [`Tuple::from_map`], which checks that the
-/// values conform to the heading exactly as the full decode does (and keeps
-/// the decoded map instead of rebuilding it), so a corrupt
-/// or non-conforming record is rejected on both paths. The on-disk format is
-/// unchanged.
+/// Every tuple is still built with [`Tuple::values_seed`], which checks that
+/// the values conform to the heading exactly as the full decode does, so a
+/// corrupt or non-conforming record is rejected on both paths. It compares
+/// the stored attribute names with the heading's instead of copying them.
 #[derive(Debug, Default)]
 pub(crate) struct HeadingCache {
     /// Encoded heading bytes and the heading they decode to.
@@ -111,8 +110,10 @@ impl HeadingCache {
                 (heading, rest)
             }
         };
-        let values: BTreeMap<String, ScalarValue> = deserialize_bounded(values_bytes)?;
-        Tuple::from_map(heading, values).map_err(|e| HeapError::Serialization(e.to_string()))
+        let mut decoder = postcard::Deserializer::from_bytes(values_bytes);
+        Tuple::values_seed(&heading)
+            .deserialize(&mut decoder)
+            .map_err(|e| HeapError::Serialization(e.to_string()))
     }
 }
 

@@ -204,7 +204,7 @@ fn group_and_build_tuples(
 
     // Sort tuples for deterministic Last Write Wins
     let mut sorted_tuples: Vec<&Tuple> = relation.tuples().collect();
-    sorted_tuples.sort_by(|a, b| a.values().cmp(b.values()));
+    sorted_tuples.sort_by(|a, b| a.values().cmp(&b.values()));
 
     for tuple in sorted_tuples {
         let mut group_key = Vec::with_capacity(group_attrs.len());

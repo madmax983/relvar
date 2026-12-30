@@ -33,3 +33,4 @@ pub mod redo;
 pub mod delta_check;
 pub mod key_index_delta;
 pub mod value_cache;
+pub mod positional;

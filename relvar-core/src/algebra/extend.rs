@@ -34,9 +34,12 @@
 //! assert_eq!(result.degree(), 3);  // price, quantity, total
 //! ```
 
+use crate::types::{RelationType, ScalarType, TupleType};
+use crate::values::tuple_values::{Layout, take_value};
 use crate::values::{Relation, ScalarValue, Tuple};
 use alloc::string::String;
 use alloc::string::ToString;
+use alloc::sync::Arc;
 use thiserror::Error;
 
 /// The boundaries of extending knowledge.
@@ -117,7 +120,7 @@ impl Relation {
     pub fn extend<F>(
         &self,
         attr_name: &str,
-        attr_type: crate::types::ScalarType,
+        attr_type: ScalarType,
         compute: F,
     ) -> Result<Relation, ExtendError>
     where
@@ -132,8 +135,9 @@ impl Relation {
         let mut new_heading = self.relation_type().tuple_type().clone();
         new_heading = new_heading.with_attribute(attr_name.to_string(), attr_type.clone());
 
-        let new_rel_type = crate::types::RelationType::new(new_heading.clone());
-        let new_heading_arc = alloc::sync::Arc::new(new_heading);
+        let new_heading_arc = Arc::new(new_heading);
+        let new_rel_type = RelationType::new(Arc::clone(&new_heading_arc));
+        let layout = extension_layout(self.relation_type().heading(), new_heading_arc);
 
         // Create extended tuples
         //
@@ -146,20 +150,19 @@ impl Relation {
         // O(N) validation overhead.
         let mut extended_tuples = crate::collections::HashSet::with_capacity(self.cardinality());
         for tuple in self.tuples() {
-            extended_tuples.insert(create_extended_tuple(
-                tuple,
-                attr_name,
-                &attr_type,
-                &new_heading_arc,
-                &compute,
-            )?);
+            let computed = compute_checked(tuple, attr_name, &attr_type, &compute)?;
+            let values = tuple.positional();
+            extended_tuples.insert(layout.build(|source| match *source {
+                Some(position) => values[position].clone(),
+                None => computed.clone(),
+            }));
         }
 
         // Safety:
         // We guarantee that extended_tuples conform to new_rel_type because:
         // - new_rel_type uses new_heading
-        // - Tuples are created with new_heading in create_extended_tuple
-        // - create_extended_tuple ensures the computed value type matches
+        // - The layout builds tuples of new_heading
+        // - compute_checked ensures the computed value type matches
         Ok(Relation::from_body_unchecked(new_rel_type, extended_tuples))
     }
 
@@ -190,7 +193,7 @@ impl Relation {
     pub fn extend_into<F>(
         self,
         attr_name: &str,
-        attr_type: crate::types::ScalarType,
+        attr_type: ScalarType,
         compute: F,
     ) -> Result<Relation, ExtendError>
     where
@@ -205,42 +208,46 @@ impl Relation {
         let mut new_heading = self.relation_type().tuple_type().clone();
         new_heading = new_heading.with_attribute(attr_name.to_string(), attr_type.clone());
 
-        let new_rel_type = crate::types::RelationType::new(new_heading.clone());
-        let new_heading_arc = alloc::sync::Arc::new(new_heading);
+        let new_heading_arc = Arc::new(new_heading);
+        let new_rel_type = RelationType::new(Arc::clone(&new_heading_arc));
+        let layout = extension_layout(self.relation_type().heading(), new_heading_arc);
 
         let mut extended_tuples = crate::collections::HashSet::with_capacity(self.cardinality());
 
         // Take ownership of the tuples from self
         for tuple in self.into_iter() {
-            extended_tuples.insert(create_extended_tuple_owned(
-                tuple,
-                attr_name,
-                &attr_type,
-                &new_heading_arc,
-                &compute,
-            )?);
+            let computed = compute_checked(&tuple, attr_name, &attr_type, &compute)?;
+            let mut values = tuple.into_positional();
+            extended_tuples.insert(layout.build(|source| match *source {
+                Some(position) => take_value(&mut values, position),
+                None => computed.clone(),
+            }));
         }
 
         Ok(Relation::from_body_unchecked(new_rel_type, extended_tuples))
     }
 }
 
-/// Helper function to create a single extended tuple.
-fn create_extended_tuple<F>(
+/// How to build an extended tuple: from the position of each attribute in
+/// `source`, or the computed value (`None`) for the one that is not there.
+fn extension_layout(source: &TupleType, new_heading: Arc<TupleType>) -> Layout<Option<usize>> {
+    let source = source.attributes();
+    Layout::new(new_heading, |name| Some(source.position(name)))
+}
+
+/// Computes the new attribute's value for `tuple` and checks its type.
+///
+/// The other values come from a valid tuple, so this is the only one to check.
+fn compute_checked<F>(
     tuple: &Tuple,
     attr_name: &str,
-    attr_type: &crate::types::ScalarType,
-    new_heading: &alloc::sync::Arc<crate::types::TupleType>,
+    attr_type: &ScalarType,
     compute: &F,
-) -> Result<Tuple, ExtendError>
+) -> Result<ScalarValue, ExtendError>
 where
     F: Fn(&Tuple) -> ScalarValue,
 {
     let computed_value = compute(tuple);
-
-    // Manual type check for the new value
-    // We only need to check this one value because the existing values
-    // come from a valid tuple and are guaranteed to match the rest of the heading.
     if !computed_value.is_type(attr_type) {
         return Err(ExtendError::TupleCreation(format!(
             "Type mismatch for attribute '{}': expected {}, got {}",
@@ -249,42 +256,7 @@ where
             computed_value.scalar_type().name()
         )));
     }
-
-    let mut new_values = tuple.values().clone();
-    new_values.insert(attr_name.to_string(), computed_value);
-
-    // Safety: We verified the new value's type above, and existing values
-    // are known to be valid because they come from a valid Tuple.
-    // Using new_unchecked avoids O(N) validation per tuple where N is degree.
-    Ok(Tuple::new_unchecked(new_heading.clone(), new_values))
-}
-
-/// Helper function to create a single extended tuple by taking ownership of the source tuple.
-fn create_extended_tuple_owned<F>(
-    tuple: Tuple,
-    attr_name: &str,
-    attr_type: &crate::types::ScalarType,
-    new_heading: &alloc::sync::Arc<crate::types::TupleType>,
-    compute: &F,
-) -> Result<Tuple, ExtendError>
-where
-    F: Fn(&Tuple) -> ScalarValue,
-{
-    let computed_value = compute(&tuple);
-
-    if !computed_value.is_type(attr_type) {
-        return Err(ExtendError::TupleCreation(format!(
-            "Type mismatch for attribute '{}': expected {}, got {}",
-            attr_name,
-            attr_type.name(),
-            computed_value.scalar_type().name()
-        )));
-    }
-
-    let mut new_values = tuple.into_values();
-    new_values.insert(attr_name.to_string(), computed_value);
-
-    Ok(Tuple::new_unchecked(new_heading.clone(), new_values))
+    Ok(computed_value)
 }
 
 #[cfg(test)]

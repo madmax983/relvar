@@ -34,8 +34,9 @@
 
 use crate::error::DatabaseError;
 use crate::types::{RelationType, TupleType};
+use crate::values::tuple_values::{Layout, take_value};
 use crate::values::{Relation, Tuple};
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::string::ToString;
 use alloc::sync::Arc;
@@ -145,28 +146,19 @@ impl Relation {
         let (new_heading, new_names) =
             build_renamed_heading_and_names(self.relation_type().heading(), mappings)?;
 
-        let new_rel_type = RelationType::new(new_heading.clone());
-        let new_heading_arc = Arc::new(new_heading);
-        let new_names_arc = Arc::new(new_names);
+        let new_heading = Arc::new(new_heading);
+        let new_rel_type = RelationType::new(Arc::clone(&new_heading));
+        if new_names.is_sorted() {
+            return Ok(self.with_heading(new_rel_type));
+        }
+        let layout = Layout::new(new_heading, |name| {
+            new_names.iter().position(|new_name| new_name == name)
+        });
 
         // Rename attributes in each tuple
         let renamed_tuples = self.tuples().map(move |tuple| {
-            // Optimization: Zip pre-calculated new names with values.
-            // Both iterators follow the sorted order of old attribute names.
-            // - new_names_arc was built by iterating heading().attributes() (sorted by old_name)
-            // - tuple.values().values() iterates values sorted by old_name (BTreeMap keys)
-            let values_map: BTreeMap<String, _> = new_names_arc
-                .iter()
-                .zip(tuple.values().values())
-                .map(|(new_name, value)| (new_name.clone(), value.clone()))
-                .collect();
-
-            // Safety:
-            // 1. We constructed new_heading directly from old_heading with renames applied.
-            // 2. We constructed values_map by zipping new names with old values in the same order.
-            // 3. Types are preserved (we clone the type from old heading to new heading).
-            // 4. New names are pairwise distinct (validated), so no value is lost.
-            Tuple::new_unchecked(new_heading_arc.clone(), values_map)
+            let values = tuple.positional();
+            layout.build(|&position| values[position].clone())
         });
 
         // Safety:
@@ -181,10 +173,9 @@ impl Relation {
 
     /// Renames attributes in this relation according to the provided mapping, consuming the relation.
     ///
-    /// This is an optimized version of `rename` that avoids allocating a new
-    /// collection for the tuples' inner values, instead migrating them in-place
-    /// from the old names to the new names while consuming the source relation.
-    /// This reduces heap allocations and `.clone()` overhead.
+    /// This is an optimized version of `rename` that moves the values of
+    /// tuples nothing else shares into the renamed tuples instead of cloning
+    /// them.
     ///
     /// # Errors
     ///
@@ -213,33 +204,20 @@ impl Relation {
         let (new_heading, new_names) =
             build_renamed_heading_and_names(self.relation_type().heading(), mappings)?;
 
-        let new_rel_type = RelationType::new(new_heading.clone());
-        let new_heading_arc = Arc::new(new_heading);
+        let new_heading = Arc::new(new_heading);
+        let new_rel_type = RelationType::new(Arc::clone(&new_heading));
+        if new_names.is_sorted() {
+            return Ok(self.with_heading(new_rel_type));
+        }
+        let layout = Layout::new(new_heading, |name| {
+            new_names.iter().position(|new_name| new_name == name)
+        });
 
-        // Rename attributes in each tuple by consuming it
+        // Rename attributes in each tuple by consuming it. New names are
+        // pairwise distinct (validated), so each value is taken once.
         let renamed_tuples = self.into_iter().map(move |tuple| {
-            // Optimization: Zip pre-calculated new names with consumed (key, value) pairs.
-            // Both iterators follow the sorted order of old attribute names.
-            // By keeping the old key string, we can reuse its memory allocation
-            // if the name didn't actually change, avoiding String cloning.
-            let values_map: BTreeMap<String, _> = new_names
-                .iter()
-                .zip(tuple.into_values())
-                .map(|(new_name, (old_name, value))| {
-                    if new_name == &old_name {
-                        // Reuse the existing string allocation
-                        (old_name, value)
-                    } else {
-                        // Must allocate a new string for the changed name
-                        (new_name.clone(), value)
-                    }
-                })
-                .collect();
-
-            // Safety:
-            // Same as rename: new names and types are guaranteed to match
-            // the new heading we constructed above.
-            Tuple::new_unchecked(new_heading_arc.clone(), values_map)
+            let mut values = tuple.into_positional();
+            layout.build(|&position| take_value(&mut values, position))
         });
 
         // Safety: We guarantee that renamed_tuples conform to new_rel_type
@@ -247,6 +225,17 @@ impl Relation {
             new_rel_type,
             renamed_tuples,
         ))
+    }
+
+    /// The tuples of this relation under `relation_type`, whose heading has
+    /// the same attribute types at the same positions. The tuples share
+    /// their values with this relation's, so nothing is copied.
+    fn with_heading(&self, relation_type: RelationType) -> Self {
+        let heading = Arc::clone(relation_type.heading_arc());
+        let tuples = self.tuples().map(move |tuple| {
+            Tuple::from_positional(Arc::clone(&heading), Arc::clone(tuple.positional_arc()))
+        });
+        Self::from_tuples_unchecked(relation_type, tuples)
     }
 }
 
@@ -274,8 +263,8 @@ fn build_renamed_heading_and_names(
     let mut new_heading = TupleType::new();
 
     // Also pre-calculate the new names in the sorted order of attributes
-    // This vector will align perfectly with tuple.values().values() iteration
-    // because both follow BTreeMap's sorted key order.
+    // This vector aligns with the positions of a tuple's values, which follow
+    // the same order.
     let mut new_names = Vec::with_capacity(old_heading.degree());
 
     for (old_name, attr_type) in old_heading.attributes() {

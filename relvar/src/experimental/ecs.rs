@@ -188,7 +188,7 @@ impl<E: StorageEngine> World<E> {
         // But wait, Tuple internals are private. We can use `tuple!` macro or `Tuple::new`.
         // `data` has values. We extract them.
 
-        let mut values = data.values().clone(); // Clone the BTreeMap
+        let mut values = data.values().to_map(); // Clone the BTreeMap
         values.insert(ENTITY_ID_ATTR.to_string(), ScalarValue::Int(entity));
 
         // Get the relation type to ensure correct schema
@@ -314,7 +314,7 @@ impl<E: StorageEngine> World<E> {
             let new_data = updater(joined_tuple);
 
             // Merge entity_id into new_data
-            let mut values = new_data.values().clone();
+            let mut values = new_data.values().to_map();
             values.insert(ENTITY_ID_ATTR.to_string(), ScalarValue::Int(entity_id));
 
             let full_tuple = Tuple::new(target_heading.clone(), values)

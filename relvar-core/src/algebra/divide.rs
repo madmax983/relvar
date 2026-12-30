@@ -217,26 +217,29 @@ fn filter_matching_candidates(
     dividend: &Relation,
     dividend_heading: &crate::types::TupleType,
 ) -> Relation {
-    use alloc::collections::BTreeMap;
+    use crate::values::tuple_values::Layout;
     use alloc::sync::Arc;
 
-    // Clone dividend_heading once outside the loop to avoid repeated clones
-    let dividend_heading_arc = Arc::new(dividend_heading.clone());
+    // Each dividend attribute is one of the candidate or of the divisor.
+    let candidate_attrs = candidates.relation_type().clone();
+    let candidate_attrs = candidate_attrs.heading().attributes();
+    let divisor_attrs = divisor.relation_type().heading().attributes();
+    let layout = Layout::new(Arc::new(dividend_heading.clone()), |name| {
+        let of_divisor = |position| (true, position);
+        let of_candidate = |position| (false, position);
+        divisor_attrs
+            .position(name)
+            .map(of_divisor)
+            .or_else(|| candidate_attrs.position(name).map(of_candidate))
+    });
 
     candidates.restrict_into(|candidate| {
         // Check if ALL divisor tuples match when extended with this candidate
         divisor.tuples().all(|divisor_tuple| {
-            // Extend candidate with divisor tuple using iterator-based approach
-            let extended_values: BTreeMap<_, _> = candidate
-                .values()
-                .iter()
-                .chain(divisor_tuple.values())
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-
-            // Create extended tuple
-            let extended_tuple =
-                crate::values::Tuple::new_unchecked(dividend_heading_arc.clone(), extended_values);
+            let extended_tuple = layout.build(|&(of_divisor, position)| {
+                let tuple = if of_divisor { divisor_tuple } else { candidate };
+                tuple.positional()[position].clone()
+            });
 
             // Check if this extended tuple exists in the dividend
             dividend.contains(&extended_tuple)
