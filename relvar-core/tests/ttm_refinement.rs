@@ -67,9 +67,9 @@ impl Model {
 
     /// Reads a relation into the model (its heading and its set of tuples).
     fn of(r: &Relation) -> Self {
-        let mut m = Self::empty(r.relation_type().heading().attributes().clone());
+        let mut m = Self::empty(r.relation_type().heading().attributes().to_map());
         for t in r.tuples() {
-            m.insert(t.values().clone());
+            m.insert(t.values().to_map());
         }
         m
     }
@@ -434,7 +434,7 @@ fn m_ungroup(r: &Model, rva: &str) -> Option<Model> {
         let mut outer = t.clone();
         outer.remove(rva);
         for v in nested.tuples() {
-            out.insert(union_tuples(&outer, v.values()));
+            out.insert(union_tuples(&outer, &v.values().to_map()));
         }
     }
     Some(out)
@@ -766,7 +766,7 @@ fn strs(v: &[String]) -> Vec<&str> {
 }
 
 fn heading_of(r: &Relation) -> Heading {
-    r.relation_type().heading().attributes().clone()
+    r.relation_type().heading().attributes().to_map()
 }
 
 // ---------------------------------------------------------------------------
@@ -785,8 +785,8 @@ proptest! {
     ) {
         let p = Pred { attr: attr.to_string(), value, negate };
         let want = m_restrict(&Model::of(&r), |t| p.holds(t));
-        check_refines(&r.restrict(|t| p.holds(t.values())), &want)?;
-        check_refines(&r.clone().restrict_into(|t| p.holds(t.values())), &want)?;
+        check_refines(&r.restrict(|t| p.holds(&t.values().to_map())), &want)?;
+        check_refines(&r.clone().restrict_into(|t| p.holds(&t.values().to_map())), &want)?;
     }
 
     #[test]
@@ -885,8 +885,8 @@ proptest! {
     fn extend_refines_model(r in relation(), attr in name(), k in 0u8..3) {
         let ty = ext_type(k);
         let want = m_extend(&Model::of(&r), &attr, &ty, |t| ext_fn(k, t));
-        check(r.extend(&attr, ty.clone(), |t| ext_fn(k, t.values())), want.clone())?;
-        check(r.clone().extend_into(&attr, ty, |t| ext_fn(k, t.values())), want)?;
+        check(r.extend(&attr, ty.clone(), |t| ext_fn(k, &t.values().to_map())), want.clone())?;
+        check(r.clone().extend_into(&attr, ty, |t| ext_fn(k, &t.values().to_map())), want)?;
     }
 
     #[test]

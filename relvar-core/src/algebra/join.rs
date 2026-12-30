@@ -43,8 +43,8 @@
 use crate::collections::{HashMap, HashSet};
 use crate::error::DatabaseError;
 use crate::types::{RelationType, ScalarType, TupleType};
+use crate::values::tuple_values::Layout;
 use crate::values::{Relation, ScalarValue, Tuple};
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::string::ToString;
 use alloc::sync::Arc;
@@ -182,8 +182,8 @@ impl Relation {
         let common_attrs = compute_common_attributes(self, other)?;
         let result_heading = compute_natural_join_heading(self, other);
 
-        let result_rel_type = RelationType::new(result_heading.clone());
         let result_heading_arc = Arc::new(result_heading);
+        let result_rel_type = RelationType::new(Arc::clone(&result_heading_arc));
 
         // Perform Hash Join
         let (build_rel, probe_rel) = determine_hash_join_sides(self, other);
@@ -339,8 +339,8 @@ impl Relation {
         // Disjoint headings: the result heading is their union.
         let result_heading = compute_natural_join_heading(self, other);
 
-        let result_rel_type = RelationType::new(result_heading.clone());
         let result_heading_arc = Arc::new(result_heading);
+        let result_rel_type = RelationType::new(Arc::clone(&result_heading_arc));
 
         // Perform theta join
         let joined_tuples = compute_theta_join_tuples(self, other, predicate, &result_heading_arc);
@@ -418,7 +418,7 @@ fn probe_and_combine_single<'a>(
     probe_rel: &'a Relation,
     build_map: &HashMap<&'a ScalarValue, Vec<&'a Tuple>>,
     attr: &str,
-    result_heading: &Arc<TupleType>,
+    layout: &Layout<JoinSource>,
 ) -> Result<HashSet<Tuple>, JoinError> {
     // Optimization: Pre-allocate a `HashSet` instead of a `Vec` to accumulate tuples.
     // This directly avoids the redundant intermediate heap allocation of a `Vec`
@@ -432,7 +432,7 @@ fn probe_and_combine_single<'a>(
 
         if let Some(matching_tuples) = build_map.get(val) {
             for build_tuple in matching_tuples {
-                joined_tuples.insert(combine_tuples(build_tuple, probe_tuple, result_heading)?);
+                joined_tuples.insert(combine_tuples(build_tuple, probe_tuple, layout));
             }
         }
     }
@@ -495,7 +495,7 @@ fn probe_and_combine<'t, 'a>(
     probe_rel: &'t Relation,
     build_map: &HashMap<JoinKey<'t, 'a>, Vec<&'t Tuple>>,
     common_attrs: &'a [String],
-    result_heading: &Arc<TupleType>,
+    layout: &Layout<JoinSource>,
 ) -> Result<HashSet<Tuple>, JoinError> {
     // Optimization: Pre-allocate a `HashSet` instead of a `Vec` to accumulate tuples.
     // This directly avoids the redundant intermediate heap allocation of a `Vec`
@@ -510,7 +510,7 @@ fn probe_and_combine<'t, 'a>(
 
         if let Some(matching_tuples) = build_map.get(&key) {
             for build_tuple in matching_tuples {
-                joined_tuples.insert(combine_tuples(build_tuple, probe_tuple, result_heading)?);
+                joined_tuples.insert(combine_tuples(build_tuple, probe_tuple, layout));
             }
         }
     }
@@ -537,14 +537,15 @@ fn perform_hash_join(
     common_attrs: &[String],
     result_heading: &Arc<TupleType>,
 ) -> Result<HashSet<Tuple>, JoinError> {
+    let layout = join_layout(build_rel, probe_rel, result_heading);
     if common_attrs.len() == 1 {
         // Optimization for single-attribute joins
         let attr = &common_attrs[0];
         let build_map = build_join_map_single(build_rel, attr)?;
-        probe_and_combine_single(probe_rel, &build_map, attr, result_heading)
+        probe_and_combine_single(probe_rel, &build_map, attr, &layout)
     } else {
         let build_map = build_join_map(build_rel, common_attrs)?;
-        probe_and_combine(probe_rel, &build_map, common_attrs, result_heading)
+        probe_and_combine(probe_rel, &build_map, common_attrs, &layout)
     }
 }
 
@@ -566,108 +567,51 @@ where
     let capacity = core::cmp::max(left.cardinality(), right.cardinality());
     let mut joined_tuples = HashSet::with_capacity(capacity);
 
+    let layout = join_layout(left, right, result_heading);
     for tuple1 in left.tuples() {
         for tuple2 in right.tuples() {
             if !predicate(tuple1, tuple2) {
                 continue;
             }
 
-            if let Ok(combined_tuple) = combine_tuples(tuple1, tuple2, result_heading) {
-                joined_tuples.insert(combined_tuple);
-            }
+            joined_tuples.insert(combine_tuples(tuple1, tuple2, &layout));
         }
     }
     joined_tuples
 }
 
-/// Helper to combine two tuples into a single tuple.
+/// The side of a join a result attribute comes from, and its position there.
+enum JoinSource {
+    Primary(usize),
+    Secondary(usize),
+}
+
+/// How the tuples of a join are built from a tuple of each side.
 ///
 /// Common attributes take `primary`'s value; callers guarantee the two values
 /// are equal (natural join key match) or that there are none (theta join).
-fn combine_tuples(
-    primary: &Tuple,
-    secondary: &Tuple,
+fn join_layout(
+    primary: &Relation,
+    secondary: &Relation,
     result_heading: &Arc<TupleType>,
-) -> Result<Tuple, JoinError> {
-    let values = merge_tuple_values(primary, secondary);
-
-    // Safety:
-    // 1. Primary and secondary tuples are valid and conform to their headings.
-    // 2. Result heading is the union of both headings.
-    // 3. We combined values from both, respecting types.
-    // 4. Therefore, the resulting map conforms to result_heading.
-    //
-    // BTreeMap::from_iter is efficient (O(N)) when input is already sorted.
-    // We defer cloning to the iterator mapping step to avoid repeatedly cloning
-    // discarded values or allocating strings inside the hot loop.
-    let combined_values = BTreeMap::from_iter(values);
-
-    Ok(Tuple::new_unchecked(
-        result_heading.clone(),
-        combined_values,
-    ))
+) -> Layout<JoinSource> {
+    let primary = primary.relation_type().heading().attributes();
+    let secondary = secondary.relation_type().heading().attributes();
+    Layout::new(Arc::clone(result_heading), |name| {
+        primary
+            .position(name)
+            .map(JoinSource::Primary)
+            .or_else(|| secondary.position(name).map(JoinSource::Secondary))
+    })
 }
 
-/// Helper to merge values from two tuples.
-///
-/// Optimization: Uses a merge-sort style iteration to combine values.
-/// Since both BTreeMaps are sorted, we can iterate through them simultaneously
-/// and build the new map in O(N) time without O(log N) insertions.
-fn merge_tuple_values<'a>(primary: &'a Tuple, secondary: &'a Tuple) -> Vec<(String, ScalarValue)> {
-    let mut iter_p = primary.values().iter().peekable();
-    let mut iter_s = secondary.values().iter().peekable();
-
-    // Pre-allocate to avoid reallocations
-    let mut values = Vec::with_capacity(primary.degree() + secondary.degree());
-
-    loop {
-        if !merge_next_values(&mut iter_p, &mut iter_s, &mut values) {
-            break;
-        }
-    }
-    values
-}
-
-/// Helper to merge the next value from the primary and secondary tuples.
-/// Returns `true` if a value was merged, `false` if both iterators are empty.
-fn merge_next_values<'a>(
-    iter_p: &mut core::iter::Peekable<alloc::collections::btree_map::Iter<'a, String, ScalarValue>>,
-    iter_s: &mut core::iter::Peekable<alloc::collections::btree_map::Iter<'a, String, ScalarValue>>,
-    values: &mut Vec<(String, ScalarValue)>,
-) -> bool {
-    match (iter_p.peek(), iter_s.peek()) {
-        (Some(&(k_p, v_p)), Some(&(k_s, v_s))) => {
-            if k_p == k_s {
-                // Common attribute: values are equal by the join key match
-                // Consume both since they match
-                values.push((k_p.clone(), v_p.clone()));
-                iter_p.next();
-                iter_s.next();
-            } else if k_p < k_s {
-                // Primary is smaller, take it
-                values.push((k_p.clone(), v_p.clone()));
-                iter_p.next();
-            } else {
-                // Secondary is smaller, take it
-                values.push((k_s.clone(), v_s.clone()));
-                iter_s.next();
-            }
-            true
-        }
-        (Some(&(k_p, v_p)), None) => {
-            // Only primary remaining
-            values.push((k_p.clone(), v_p.clone()));
-            iter_p.next();
-            true
-        }
-        (None, Some(&(k_s, v_s))) => {
-            // Only secondary remaining
-            values.push((k_s.clone(), v_s.clone()));
-            iter_s.next();
-            true
-        }
-        (None, None) => false,
-    }
+/// Helper to combine two tuples into a single tuple.
+fn combine_tuples(primary: &Tuple, secondary: &Tuple, layout: &Layout<JoinSource>) -> Tuple {
+    let (primary, secondary) = (primary.positional(), secondary.positional());
+    layout.build(|source| match *source {
+        JoinSource::Primary(position) => primary[position].clone(),
+        JoinSource::Secondary(position) => secondary[position].clone(),
+    })
 }
 
 #[cfg(test)]

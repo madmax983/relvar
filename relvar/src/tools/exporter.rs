@@ -89,7 +89,7 @@ impl<'a> Ord for SortableTuple<'a> {
         // Tuples are compared by their values.
         // Since Tuple stores values in a BTreeMap, iterating values()
         // yields them in key-sorted order, which is perfect for deterministic comparison.
-        self.0.values().cmp(other.0.values())
+        self.0.values().cmp(&other.0.values())
     }
 }
 

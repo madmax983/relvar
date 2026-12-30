@@ -26,6 +26,7 @@
 //! ```
 
 use crate::types::TupleType;
+use alloc::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 /// Defines the type of a relation.
@@ -64,7 +65,8 @@ use serde::{Deserialize, Serialize};
 #[serde(try_from = "RelationTypeUnchecked")]
 pub struct RelationType {
     /// The heading (tuple type) that defines this relation type.
-    heading: TupleType,
+    #[serde(with = "crate::values::tuple::arc_serde")]
+    heading: Arc<TupleType>,
 }
 
 impl RelationType {
@@ -99,7 +101,8 @@ impl RelationType {
     /// let rel_type = RelationType::new(heading);
     /// assert_eq!(rel_type.degree(), 2);
     /// ```
-    pub fn new(heading: TupleType) -> Self {
+    pub fn new(heading: impl Into<Arc<TupleType>>) -> Self {
+        let heading = heading.into();
         if heading.depth() + 1 > crate::types::MAX_TYPE_DEPTH {
             panic!(
                 "Type nesting too deep: {} (limit: {})",
@@ -215,6 +218,12 @@ impl RelationType {
         &self.heading
     }
 
+    /// The shared heading. The tuples of a relation share it too, which
+    /// makes comparing their headings a pointer comparison.
+    pub(crate) const fn heading_arc(&self) -> &Arc<TupleType> {
+        &self.heading
+    }
+
     /// Checks whether an attribute with the given name exists in the heading.
     ///
     /// # Arguments
@@ -263,7 +272,7 @@ impl TryFrom<RelationTypeUnchecked> for RelationType {
     /// error where the constructor would panic.
     fn try_from(unchecked: RelationTypeUnchecked) -> Result<Self, Self::Error> {
         let relation_type = Self {
-            heading: unchecked.heading,
+            heading: Arc::new(unchecked.heading),
         };
         crate::types::TypeDepthError::check(relation_type.depth())?;
         Ok(relation_type)
@@ -351,7 +360,9 @@ mod tests {
             })
             .is_err()
         );
-        let too_deep = RelationType { heading };
+        let too_deep = RelationType {
+            heading: Arc::new(heading),
+        };
 
         let json = serde_json::to_string(&too_deep).unwrap();
         assert!(serde_json::from_str::<RelationType>(&json).is_err());

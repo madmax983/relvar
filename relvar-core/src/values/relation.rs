@@ -34,7 +34,7 @@
 //! ```
 
 use crate::collections::HashSet;
-use crate::types::{RelationType, TupleType};
+use crate::types::RelationType;
 use crate::values::Tuple;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -212,8 +212,8 @@ impl PartialOrd for Relation {
 /// A deterministic total order on relation values, consistent with `Eq`
 /// (`cmp` is `Equal` exactly when the relations are equal).
 ///
-/// Relations are ordered by cardinality, then heading (see [`TupleType`]'s
-/// `Ord`), then by their bodies compared as sorted tuple sequences (see
+/// Relations are ordered by cardinality, then heading (see
+/// [`TupleType`](crate::types::TupleType)'s `Ord`), then by their bodies compared as sorted tuple sequences (see
 /// [`Tuple`]'s `Ord`). The order carries no relational meaning — bodies are
 /// unordered sets (Proscription 3) — it exists so relation values can be
 /// keys of sorted containers and sorted canonically.
@@ -372,29 +372,22 @@ impl Relation {
         // Use lower bound as a conservative estimate to avoid over-allocation if upper is None or very large
         let mut body = HashSet::with_capacity(lower);
 
-        let expected_heading = relation_type.heading();
+        // Tuples that share one heading (the common case) are checked by
+        // pointer instead of by a deep comparison. The cache *holds* the last
+        // heading that passed, so its address cannot be freed and reused by
+        // another heading.
+        let heading = relation_type.heading_arc();
+        let mut last_checked = Arc::clone(heading);
 
-        // Optimization: tuples built from one shared `Arc<TupleType>` (the
-        // common case) are checked by pointer identity instead of a deep
-        // heading comparison. The cache *holds* a clone of the last validated
-        // `Arc`, so that heading stays alive and its address can never be
-        // freed and reused by a different heading (e.g. after a duplicate
-        // tuple — and its sole `Arc` — is dropped by the set below).
-        let mut last_checked: Option<Arc<TupleType>> = None;
-
-        for tuple in iter {
+        for mut tuple in iter {
             let current = tuple.tuple_type_arc();
-            let cached = last_checked
-                .as_ref()
-                .is_some_and(|checked| Arc::ptr_eq(checked, current));
-
-            if !cached {
-                // Slow path: full structural comparison.
-                if current.as_ref() != expected_heading {
+            if !Arc::ptr_eq(current, &last_checked) {
+                if current != heading {
                     return Err(RelationError);
                 }
-                last_checked = Some(Arc::clone(current));
+                last_checked = Arc::clone(current);
             }
+            tuple.share_heading(heading);
 
             body.insert(tuple);
         }
@@ -604,13 +597,42 @@ impl Relation {
     /// let was_inserted_again = relation.insert(tuple!{ id: 1i64 }).unwrap();
     /// assert!(!was_inserted_again);
     /// ```
-    pub fn insert(&mut self, tuple: Tuple) -> Result<bool, RelationError> {
+    pub fn insert(&mut self, mut tuple: Tuple) -> Result<bool, RelationError> {
         // Verify tuple conforms to the relation type
-        if tuple.tuple_type() != self.relation_type.heading() {
-            return Err(RelationError);
+        let heading = self.relation_type.heading_arc();
+        if !Arc::ptr_eq(tuple.tuple_type_arc(), heading) {
+            if tuple.tuple_type() != self.relation_type.heading() {
+                return Err(RelationError);
+            }
+            tuple.share_heading(heading);
         }
 
         Ok(Arc::make_mut(&mut self.body).insert(tuple))
+    }
+
+    /// Removes a tuple from the relation value.
+    ///
+    /// Returns whether the relation contained it. Costs O(1), except that
+    /// the first write to a body shared with a clone copies it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use relvar_core::tuple;
+    /// use relvar_core::types::{RelationType, ScalarType, TupleType};
+    /// use relvar_core::values::Relation;
+    ///
+    /// let heading = TupleType::new().with_attribute("id", ScalarType::Int);
+    /// let mut relation = Relation::new(RelationType::new(heading));
+    /// relation.insert(tuple! { id: 1i64 }).unwrap();
+    ///
+    /// assert!(relation.remove(&tuple! { id: 1i64 }));
+    /// assert!(!relation.remove(&tuple! { id: 1i64 }));
+    /// assert!(relation.is_empty());
+    /// ```
+    pub fn remove(&mut self, tuple: &Tuple) -> bool {
+        // Look first: a miss must not copy a shared body.
+        self.body.contains(tuple) && Arc::make_mut(&mut self.body).remove(tuple)
     }
 
     /// Checks if the relation contains a specific tuple.
@@ -1062,6 +1084,7 @@ mod deserialize_validation_tests {
     use super::*;
     use crate::tuple;
     use crate::types::ScalarType;
+    use crate::types::TupleType;
     use crate::values::ScalarValue;
 
     fn id_type() -> RelationType {

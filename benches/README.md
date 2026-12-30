@@ -104,6 +104,16 @@ Measures the durable write path on files, against a relvar of 10,000 tuples
 cargo bench -p relvar --bench write_path
 ```
 
+### Read-Path Benchmarks (`relvar/benches/read_path.rs`)
+
+Measures reading a relvar of 10,000 tuples from files (ADR 0013 and
+ADR 0014): `first_query_10000` decodes every tuple from the heap, and
+`repeated_query_10000` finds the value in memory.
+
+```bash
+cargo bench -p relvar --bench read_path
+```
+
 **Key Metrics:**
 - Throughput: operations/second
 - Latency: time per operation

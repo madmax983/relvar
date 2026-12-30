@@ -33,7 +33,10 @@ const INSERT_BATCH: usize = 256;
 const REDO_CHECKPOINT_CHANGES: usize = 1000;
 
 mod auto_checkpoint;
+mod value_cache;
 pub use auto_checkpoint::{AutoCheckpoint, DEFAULT_AUTO_CHECKPOINT_WAL_BYTES};
+pub use value_cache::DEFAULT_VALUE_CACHE_TUPLES;
+use value_cache::ValueCache;
 
 /// Per-transaction isolation bookkeeping.
 ///
@@ -172,6 +175,12 @@ pub struct PersistentEngine<P: DeviceProvider = DefaultProvider> {
     /// [`take_auto_checkpoint_error`](PersistentEngine::take_auto_checkpoint_error)
     /// takes it.
     auto_checkpoint_error: Option<StorageError>,
+    /// Current relvar values kept between statements (ADR 0013). Behind a
+    /// lock because reads only have `&self`.
+    value_cache: RwLock<ValueCache>,
+    /// Compare every value the cache answers with a heap scan.
+    #[cfg(any(test, feature = "sim"))]
+    check_value_cache: bool,
     /// Storage Manager for physical data handling. It owns the device
     /// provider, which for a directory holds the exclusive directory lock
     /// for the engine's lifetime. Declared last so the lock is released
@@ -335,6 +344,9 @@ impl<P: DeviceProvider> PersistentEngine<P> {
             txn_tracker: RwLock::new(TxnTracker::default()),
             auto_checkpoint: AutoCheckpoint::default(),
             auto_checkpoint_error: None,
+            value_cache: RwLock::new(ValueCache::new(DEFAULT_VALUE_CACHE_TUPLES)),
+            #[cfg(any(test, feature = "sim"))]
+            check_value_cache: cfg!(test),
             storage_manager: RwLock::new(storage_manager),
         };
 
@@ -613,6 +625,57 @@ impl<P: DeviceProvider> PersistentEngine<P> {
             .set_write_back_threshold(pages);
     }
 
+    /// The most tuples the engine keeps in memory as current relvar values,
+    /// over all relvars (see
+    /// [`set_value_cache_capacity`](Self::set_value_cache_capacity)).
+    #[must_use]
+    pub fn value_cache_capacity(&self) -> usize {
+        self.value_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .capacity()
+    }
+
+    /// Sets how many tuples the engine may keep in memory as current relvar
+    /// values, over all relvars (ADR 0013).
+    ///
+    /// The value a read finds is kept and carried through later writes, so
+    /// reading a relvar again does not read its heap. When a new value does
+    /// not fit, those read least recently are dropped. `0` keeps none:
+    /// every read then scans the heap. The default is
+    /// [`DEFAULT_VALUE_CACHE_TUPLES`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use relvar_core::storage_engine::StorageEngine;
+    /// use relvar_core::tuple;
+    /// use relvar_core::types::{RelationType, ScalarType, TupleType};
+    /// use relvar_storage::PersistentEngine;
+    /// use relvar_storage::provider::MemProvider;
+    ///
+    /// let mut engine = PersistentEngine::open_on(MemProvider::new()).unwrap();
+    /// engine.set_value_cache_capacity(1_000);
+    /// let heading = TupleType::new().with_attribute("id", ScalarType::Int);
+    /// engine.create_relation("R", RelationType::new(heading)).unwrap();
+    /// engine.insert_tuple("R", tuple! { id: 1i64 }).unwrap();
+    /// assert_eq!(engine.load_relation("R").unwrap().cardinality(), 1);
+    /// ```
+    pub fn set_value_cache_capacity(&mut self, tuples: usize) {
+        self.value_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_capacity(tuples);
+    }
+
+    /// Makes every read that the value cache answers also scan the heap,
+    /// and fail if the two differ. Simulation and tests use it to check
+    /// both at once.
+    #[cfg(any(test, feature = "sim"))]
+    pub fn set_value_cache_check(&mut self, check: bool) {
+        self.check_value_cache = check;
+    }
+
     /// Runs the automatic checkpoint when the policy says it is due.
     ///
     /// Called at the end of every transaction, whatever its outcome. Due
@@ -766,10 +829,13 @@ impl<P: DeviceProvider> StorageEngine for PersistentEngine<P> {
         self.storage_manager
             .write()
             .map_err(|_| StorageError::Other("StorageManager lock poisoned".to_string()))?
-            .create_relation_at(name, relation_type, created_lsn)
+            .create_relation_at(name, relation_type, created_lsn)?;
+        self.with_cache(|cache| cache.forget(name))?;
+        Ok(())
     }
 
     fn drop_relation(&mut self, name: &str) -> Result<(), StorageError> {
+        self.with_cache(|cache| cache.forget(name))?;
         self.storage_manager
             .write()
             .map_err(|_| StorageError::Other("StorageManager lock poisoned".to_string()))?
@@ -825,10 +891,7 @@ impl<P: DeviceProvider> StorageEngine for PersistentEngine<P> {
             self.load_relation_for_txn(name, txn_id)
         } else {
             let snapshot = self.get_snapshot_for_current_context()?;
-            self.storage_manager
-                .write()
-                .map_err(|_| StorageError::Other("StorageManager lock poisoned".to_string()))?
-                .scan_relation(name, &snapshot, &self.txn_pool, &self.committed_txns)
+            self.read_value(name, &snapshot)
         }
     }
 
@@ -1049,6 +1112,7 @@ impl<P: DeviceProvider> PersistentEngine<P> {
         // fails typed while the transaction is still live and retryable.
         self.txn_pool.abort(txn_id).map_err(StorageError::from)?;
         self.logged_txns.remove(&txn_id);
+        self.with_cache(|cache| cache.abort(txn_id))?;
 
         // Recycle the transaction's version records (infallible): its
         // versions stay on disk but invisible, for GC to reclaim.
@@ -1173,6 +1237,8 @@ impl<P: DeviceProvider> PersistentEngine<P> {
             })?;
 
         self.committed_txns.insert(snapshot.txn_id);
+        let others_live = self.txn_pool.active_count() > 0;
+        self.with_cache(|cache| cache.commit(snapshot.txn_id, commit_lsn, others_live))?;
         self.logged_txns.remove(&snapshot.txn_id);
 
         // Bookkeeping: the committed transaction becomes a committed writer
@@ -1458,9 +1524,14 @@ impl<P: DeviceProvider> PersistentEngine<P> {
             }
         }
 
+        if to_delete.is_empty() && to_insert.is_empty() {
+            return self.note_write(txn_id, name);
+        }
+        self.with_cache(|cache| cache.begin_change(name, snapshot))?;
         let mut applied = AppliedChanges::default();
         let result = self.apply_relation_diff(name, txn_id, to_delete, &to_insert, &mut applied);
         if let Err(error) = result {
+            self.with_cache(|cache| cache.forget(name))?;
             let undone = self.compensate(name, txn_id, to_delete, &to_insert, &applied);
             if let Err(undo_error) = undone {
                 // The statement's partial effects could not be removed:
@@ -1474,6 +1545,10 @@ impl<P: DeviceProvider> PersistentEngine<P> {
             return Err(error);
         }
 
+        let removed = to_delete.iter().map(|version| &version.tuple);
+        self.with_cache(|cache| {
+            cache.apply_change(name, txn_id, removed, to_insert.iter().copied())
+        })?;
         self.note_write(txn_id, name)
     }
 
@@ -1571,11 +1646,62 @@ impl<P: DeviceProvider> PersistentEngine<P> {
     ) -> Result<Relation, StorageError> {
         let snapshot = self.snapshot_for_txn(txn_id)?;
         self.note_read(txn_id, name)?;
+        self.read_value(name, &snapshot)
+    }
 
+    /// Runs `step` on the value cache.
+    fn with_cache<T>(&self, step: impl FnOnce(&mut ValueCache) -> T) -> Result<T, StorageError> {
+        let mut cache = self
+            .value_cache
+            .write()
+            .map_err(|_| StorageError::Other("value cache lock poisoned".to_string()))?;
+        Ok(step(&mut cache))
+    }
+
+    /// The value of relvar `name` that `snapshot` sees: from the value
+    /// cache if it knows, else from the heap (ADR 0013).
+    fn read_value(
+        &self,
+        name: &str,
+        snapshot: &crate::mvcc::TransactionSnapshot,
+    ) -> Result<Relation, StorageError> {
+        // A heap that needs a reopen refuses reads: let the scan say so.
+        let refuses_reads = self
+            .storage_manager
+            .read()
+            .map_err(|_| StorageError::Other("StorageManager lock poisoned".to_string()))?
+            .heap_has_lost_writes(name);
+        if refuses_reads {
+            return self.scan_value(name, snapshot);
+        }
+        let cached = self.with_cache(|cache| cache.read(name, snapshot))?;
+        #[cfg(any(test, feature = "sim"))]
+        if let Some(value) = &cached
+            && self.check_value_cache
+            && *value != self.scan_value(name, snapshot)?
+        {
+            return Err(StorageError::Other(format!(
+                "the cached value of relation {name} is not the one on the heap"
+            )));
+        }
+        if let Some(value) = cached {
+            return Ok(value);
+        }
+        let value = self.scan_value(name, snapshot)?;
+        self.with_cache(|cache| cache.fill(name, snapshot, &value))?;
+        Ok(value)
+    }
+
+    /// The value of relvar `name` that `snapshot` sees, from the heap.
+    fn scan_value(
+        &self,
+        name: &str,
+        snapshot: &crate::mvcc::TransactionSnapshot,
+    ) -> Result<Relation, StorageError> {
         self.storage_manager
             .write()
             .map_err(|_| StorageError::Other("StorageManager lock poisoned".to_string()))?
-            .scan_relation(name, &snapshot, &self.txn_pool, &self.committed_txns)
+            .scan_relation(name, snapshot, &self.txn_pool, &self.committed_txns)
     }
 
     /// Inserts `tuple` into relvar `name` as seen by `txn_id`.
@@ -1607,6 +1733,7 @@ impl<P: DeviceProvider> PersistentEngine<P> {
 
         let record = insert_record(name, txn_id, &tuple)?;
         log_change(&mut self.wal, &mut self.logged_txns, txn_id, record)?;
+        self.with_cache(|cache| cache.begin_change(name, &snapshot))?;
 
         let mut manager = self
             .storage_manager
@@ -1616,6 +1743,7 @@ impl<P: DeviceProvider> PersistentEngine<P> {
             .and_then(|()| manager.insert_versions(name, &[&tuple], txn_id, &mut Vec::new()));
         drop(manager);
         if let Err(error) = inserted {
+            self.with_cache(|cache| cache.forget(name))?;
             // The log says the tuple was inserted, and the transaction may
             // still commit: log the opposite, or end the transaction.
             let undone = delete_record(name, txn_id, &tuple).and_then(|record| {
@@ -1631,9 +1759,8 @@ impl<P: DeviceProvider> PersistentEngine<P> {
             return Err(error);
         }
 
-        self.note_write(txn_id, name)?;
-
-        Ok(())
+        self.with_cache(|cache| cache.apply_change(name, txn_id, [], [&tuple]))?;
+        self.note_write(txn_id, name)
     }
 }
 

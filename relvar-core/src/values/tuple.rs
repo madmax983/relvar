@@ -28,16 +28,19 @@
 //! ```
 
 use crate::types::TupleType;
-use crate::values::ScalarValue;
+use crate::values::tuple_values::take_value;
+use crate::values::{ScalarValue, TupleValues};
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use serde::{Deserialize, Serialize};
+use serde::de::{DeserializeSeed, Deserializer, Error as _, MapAccess, Visitor};
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Serialize, Serializer};
 use thiserror::Error;
 
-mod arc_serde {
+pub(crate) mod arc_serde {
     use alloc::sync::Arc;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -143,14 +146,33 @@ pub enum TupleError {
 /// let age: i64 = person.get_typed("age").unwrap();
 /// assert_eq!(age, 30);
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "TupleUnchecked")]
 pub struct Tuple {
     /// The tuple type (heading) that this tuple conforms to.
-    #[serde(with = "arc_serde")]
     tuple_type: Arc<TupleType>,
-    /// The attribute values, keyed by attribute name.
-    values: BTreeMap<String, ScalarValue>,
+    /// The attribute values, in the name order of the heading's attributes:
+    /// one per attribute, each of its attribute's type. The names are in the
+    /// heading only. Shared between clones and copied on the first write, so
+    /// cloning a tuple allocates nothing (ADR 0014).
+    values: Arc<[ScalarValue]>,
+}
+
+/// Serialized as the heading and a map from names to values: the shape of
+/// `TupleUnchecked`.
+impl Serialize for Tuple {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        struct Values<'a>(TupleValues<'a>);
+        impl Serialize for Values<'_> {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.collect_map(self.0)
+            }
+        }
+        let mut wire = serializer.serialize_struct("Tuple", 2)?;
+        wire.serialize_field("tuple_type", self.tuple_type.as_ref())?;
+        wire.serialize_field("values", &Values(self.values()))?;
+        wire.end()
+    }
 }
 
 /// Wire shape of [`Tuple`]: decoded first, then validated by `TryFrom` so a
@@ -268,49 +290,40 @@ impl Tuple {
         M: IntoIterator<Item = (String, ScalarValue)>,
     {
         let tuple_type: Arc<TupleType> = tuple_type.into();
-        // pre-allocate if the iterator provides a size hint
-        // However BTreeMap does not support with_capacity in std yet. So just create a new one.
-        let mut values_map = BTreeMap::new();
+        let attributes = tuple_type.attributes();
+        let mut slots: Vec<Option<ScalarValue>> = Vec::new();
+        slots.resize_with(attributes.len(), || None);
 
-        // Validate values during collection to avoid double iteration and allocations on invalid data
         for (attr_name, value) in values {
-            if let Some(expected_type) = tuple_type.get_attribute_type(&attr_name) {
-                if !value.is_type(expected_type) {
-                    return Err(TupleError::TypeMismatch(
-                        attr_name,
-                        expected_type.name().to_string(),
-                        value.scalar_type().name().to_string(),
-                    ));
-                }
-                values_map.insert(attr_name, value);
-            } else {
+            let position = attributes.position(&attr_name);
+            let slot = position.and_then(|p| slots.get_mut(p));
+            let (Some(slot), Some(expected_type)) = (slot, attributes.get(&attr_name)) else {
                 return Err(TupleError::AttributeNotFound(attr_name));
+            };
+            if !value.is_type(expected_type) {
+                return Err(TupleError::TypeMismatch(
+                    attr_name,
+                    expected_type.name().to_string(),
+                    value.scalar_type().name().to_string(),
+                ));
             }
+            *slot = Some(value);
         }
 
-        // Verify all attributes have values. Optimize by checking length first.
-        if values_map.len() != tuple_type.degree() {
-            for attr_name in tuple_type.attribute_names() {
-                if !values_map.contains_key(attr_name) {
-                    return Err(TupleError::MissingValue(attr_name.clone()));
-                }
-            }
-        }
-
-        Ok(Self {
-            tuple_type,
-            values: values_map,
-        })
+        // TTM Proscription 1: every attribute has a value.
+        let values = attributes
+            .keys()
+            .zip(slots)
+            .map(|(name, slot)| slot.ok_or_else(|| TupleError::MissingValue(name.clone())))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self::from_positional(tuple_type, values.into()))
     }
 
-    /// Creates a tuple from an owned map of attribute values, keeping the map.
+    /// Creates a tuple from an owned map of attribute values.
     ///
     /// Accepts and rejects exactly what [`Tuple::new`] does, with the same
-    /// errors. The difference is cost: [`Tuple::new`] takes any iterator and
-    /// so inserts every value into a fresh map, while `from_map` validates
-    /// `values` in place and moves it into the tuple. Use it when the values
-    /// are already in a `BTreeMap`, for example right after deserializing
-    /// them.
+    /// errors. The map is already sorted by name, so each value is matched
+    /// with its attribute without a lookup.
     ///
     /// TTM: RM Proscription 4 (no nulls) and the TUPLE type generator; the
     /// check is proved exact by `lemma_conformance_check_exact` in
@@ -352,25 +365,73 @@ impl Tuple {
     {
         let tuple_type: Arc<TupleType> = tuple_type.into();
         check_conformance(&tuple_type, &values)?;
-        Ok(Self { tuple_type, values })
+        // Conforming means the same names, and both sides are sorted by name.
+        let values = values.into_values().collect::<Vec<_>>();
+        Ok(Self::from_positional(tuple_type, values.into()))
     }
 
-    /// Creates a tuple skipping all validation checks.
+    /// Decodes the serialized values of one tuple of the known `heading`:
+    /// what follows the heading in a serialized [`Tuple`].
     ///
-    /// # Safety
+    /// Accepts the map a tuple serializes its values as: every attribute of
+    /// the heading once, in name order, with a value of its type. It checks
+    /// the names in place, so decoding allocates only the values.
     ///
-    /// This function is safe in terms of memory safety (no undefined behavior),
-    /// but the resulting `Tuple` may violate relational integrity if:
-    /// - Attributes are missing
-    /// - Extra attributes are present
-    /// - Types do not match the `tuple_type`
+    /// # Examples
     ///
-    /// The caller must ensure that `values` perfectly matches `tuple_type`.
-    pub(crate) fn new_unchecked(
-        tuple_type: Arc<TupleType>,
-        values: BTreeMap<String, ScalarValue>,
-    ) -> Self {
+    /// ```
+    /// use relvar_core::tuple;
+    /// use relvar_core::values::Tuple;
+    /// use serde::de::DeserializeSeed;
+    /// use std::sync::Arc;
+    ///
+    /// let tuple = tuple! { id: 1i64, name: "Alice" };
+    /// let bytes = postcard::to_allocvec(&tuple).unwrap();
+    /// let heading_len = postcard::to_allocvec(tuple.tuple_type()).unwrap().len();
+    ///
+    /// let heading = Arc::new(tuple.tuple_type().clone());
+    /// let mut values = postcard::Deserializer::from_bytes(&bytes[heading_len..]);
+    /// let decoded = Tuple::values_seed(&heading).deserialize(&mut values).unwrap();
+    /// assert_eq!(decoded, tuple);
+    /// ```
+    pub fn values_seed<'de>(
+        heading: &Arc<TupleType>,
+    ) -> impl DeserializeSeed<'de, Value = Self> + use<'de, '_> {
+        ValuesSeed(heading)
+    }
+
+    /// Creates a tuple from its values by position, without checking them.
+    ///
+    /// The caller guarantees that `values` has one value for each attribute
+    /// of `tuple_type`, in name order, each of its attribute's type. If not,
+    /// the tuple breaks RM Prescription 9 (memory safety is not at stake).
+    pub(crate) fn from_positional(tuple_type: Arc<TupleType>, values: Arc<[ScalarValue]>) -> Self {
+        debug_assert_eq!(values.len(), tuple_type.degree());
         Self { tuple_type, values }
+    }
+
+    /// The values, in the name order of the heading's attributes.
+    pub(crate) fn positional(&self) -> &[ScalarValue] {
+        &self.values
+    }
+
+    /// [`positional`](Self::positional), to share with another tuple.
+    pub(crate) fn positional_arc(&self) -> &Arc<[ScalarValue]> {
+        &self.values
+    }
+
+    /// [`positional`](Self::positional), giving up the tuple.
+    pub(crate) fn into_positional(self) -> Arc<[ScalarValue]> {
+        self.values
+    }
+
+    /// Takes `heading`, which must equal the tuple's own, as the shared copy
+    /// to keep. The tuples of a relation all hold the relation's heading, so
+    /// that comparing two of them compares pointers and the other copies can
+    /// be freed.
+    pub(crate) fn share_heading(&mut self, heading: &Arc<TupleType>) {
+        debug_assert_eq!(&self.tuple_type, heading);
+        self.tuple_type = Arc::clone(heading);
     }
 
     /// Get the tuple type
@@ -407,7 +468,7 @@ impl Tuple {
     /// assert_eq!(t.get("name"), None);
     /// ```
     pub fn get(&self, attr_name: &str) -> Option<&ScalarValue> {
-        self.values.get(attr_name)
+        self.values().get(attr_name)
     }
 
     /// Get a typed value by attribute name.
@@ -439,10 +500,10 @@ impl Tuple {
     /// assert_eq!(names, vec!["a", "b"]);
     /// ```
     pub fn attribute_names(&self) -> impl Iterator<Item = &String> {
-        self.values.keys()
+        self.tuple_type.attribute_names()
     }
 
-    /// Get all values
+    /// Get all values, as a map from attribute names to values
     /// # Examples
     ///
     /// ```
@@ -454,8 +515,8 @@ impl Tuple {
     /// assert_eq!(map.len(), 1);
     /// assert_eq!(map.get("id"), Some(&ScalarValue::Int(1)));
     /// ```
-    pub fn values(&self) -> &BTreeMap<String, ScalarValue> {
-        &self.values
+    pub fn values(&self) -> TupleValues<'_> {
+        TupleValues::new(&self.tuple_type, &self.values)
     }
 
     /// Consumes the tuple and returns its values
@@ -470,8 +531,11 @@ impl Tuple {
     /// assert_eq!(map.len(), 1);
     /// assert_eq!(map.get("id"), Some(&ScalarValue::Int(1)));
     /// ```
-    pub fn into_values(self) -> BTreeMap<String, ScalarValue> {
-        self.values
+    pub fn into_values(mut self) -> BTreeMap<String, ScalarValue> {
+        let names = self.tuple_type.attribute_names().enumerate();
+        names
+            .map(|(position, name)| (name.clone(), take_value(&mut self.values, position)))
+            .collect()
     }
 
     /// Get the degree (number of attributes)
@@ -503,25 +567,13 @@ impl Tuple {
     /// assert!(!t.conforms_to(&wrong_heading));
     /// ```
     pub fn conforms_to(&self, tuple_type: &TupleType) -> bool {
-        // Check that all required attributes are present
-        for attr_name in tuple_type.attribute_names() {
-            if !self.values.contains_key(attr_name) {
-                return false;
-            }
-        }
-
-        // Check that all values match their types
-        for (attr_name, value) in &self.values {
-            if let Some(expected_type) = tuple_type.get_attribute_type(attr_name) {
-                if !value.is_type(expected_type) {
-                    return false;
-                }
-            } else {
-                return false;
-            }
-        }
-
-        true
+        // Both sides are in name order, so equal headings match pairwise.
+        self.degree() == tuple_type.degree()
+            && self
+                .values()
+                .iter()
+                .zip(tuple_type.attributes())
+                .all(|((name, value), (expected, ty))| name == expected && value.is_type(ty))
     }
 
     /// Set a value for an attribute (mutable)
@@ -537,23 +589,90 @@ impl Tuple {
     /// assert_eq!(t.get_typed::<i64>("id"), Some(2));
     /// ```
     pub fn set(&mut self, attr_name: String, value: ScalarValue) -> Result<(), TupleError> {
-        // Check if attribute exists in tuple type
-        let expected_type = self
-            .tuple_type
-            .get_attribute_type(&attr_name)
-            .ok_or_else(|| TupleError::AttributeNotFound(attr_name.clone()))?;
-
-        // Check type matches
+        let attributes = self.tuple_type.attributes();
+        let (Some(position), Some(expected_type)) =
+            (attributes.position(&attr_name), attributes.get(&attr_name))
+        else {
+            return Err(TupleError::AttributeNotFound(attr_name));
+        };
         if !value.is_type(expected_type) {
             return Err(TupleError::TypeMismatch(
-                attr_name.clone(),
+                attr_name,
                 expected_type.name().to_string(),
                 value.scalar_type().name().to_string(),
             ));
         }
 
-        self.values.insert(attr_name, value);
+        Arc::make_mut(&mut self.values)[position] = value;
         Ok(())
+    }
+}
+
+/// See [`Tuple::values_seed`].
+struct ValuesSeed<'a>(&'a Arc<TupleType>);
+
+impl<'de> DeserializeSeed<'de> for ValuesSeed<'_> {
+    type Value = Tuple;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Tuple, D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ValuesSeed<'_> {
+    type Value = Tuple;
+
+    fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("a value for each attribute of the heading, in name order")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Tuple, A::Error> {
+        let mut values = Vec::with_capacity(self.0.degree());
+        for (name, ty) in self.0.attributes() {
+            if map.next_key_seed(ExpectedName(name))?.is_none() {
+                return Err(A::Error::custom(TupleError::MissingValue(name.clone())));
+            }
+            let value: ScalarValue = map.next_value()?;
+            if !value.is_type(ty) {
+                return Err(A::Error::custom(TupleError::TypeMismatch(
+                    name.clone(),
+                    ty.name().to_string(),
+                    value.scalar_type().name().to_string(),
+                )));
+            }
+            values.push(value);
+        }
+        if let Some(name) = map.next_key::<String>()? {
+            return Err(A::Error::custom(TupleError::AttributeNotFound(name)));
+        }
+        Ok(Tuple::from_positional(Arc::clone(self.0), values.into()))
+    }
+}
+
+/// Decodes a string that must be this name, without copying it.
+struct ExpectedName<'a>(&'a str);
+
+impl<'de> DeserializeSeed<'de> for ExpectedName<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl Visitor<'_> for ExpectedName<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "the attribute {}", self.0)
+    }
+
+    fn visit_str<E: serde::de::Error>(self, name: &str) -> Result<(), E> {
+        if name == self.0 {
+            Ok(())
+        } else {
+            Err(E::invalid_value(serde::de::Unexpected::Str(name), &self))
+        }
     }
 }
 
@@ -565,7 +684,7 @@ impl core::hash::Hash for Tuple {
         // every tuple and tell none of them apart. Tuples that differ only
         // in heading may collide; `Eq` tells them apart.
         self.values.len().hash(state);
-        for value in self.values.values() {
+        for value in self.values.iter() {
             value.hash(state);
         }
     }
@@ -590,7 +709,7 @@ impl Ord for Tuple {
         } else {
             self.tuple_type.as_ref().cmp(other.tuple_type.as_ref())
         };
-        // Equal headings imply equal key sets, so this compares the values
+        // Equal headings imply equal names, so this compares the values
         // attribute by attribute.
         headings.then_with(|| self.values.cmp(&other.values))
     }
@@ -1112,17 +1231,26 @@ mod deserialize_validation_tests {
         Arc::new(TupleType::new().with_attribute("id", ScalarType::Int))
     }
 
-    /// Builds a tuple that bypasses validation, i.e. what a corrupted or
-    /// hostile serialized payload decodes to.
-    fn forged(values: &[(&str, ScalarValue)]) -> Tuple {
+    /// What a [`Tuple`] serializes as, with any values at all.
+    #[derive(Serialize)]
+    struct Forged {
+        tuple_type: TupleType,
+        values: BTreeMap<String, ScalarValue>,
+    }
+
+    /// Builds a corrupted or hostile payload.
+    fn forged(values: &[(&str, ScalarValue)]) -> Forged {
         let values = values
             .iter()
             .map(|(name, value)| ((*name).to_string(), value.clone()))
             .collect();
-        Tuple::new_unchecked(id_heading(), values)
+        Forged {
+            tuple_type: TupleType::clone(&id_heading()),
+            values,
+        }
     }
 
-    fn assert_rejected(forged: &Tuple) {
+    fn assert_rejected(forged: &Forged) {
         let json = serde_json::to_string(forged).unwrap();
         assert!(
             serde_json::from_str::<Tuple>(&json).is_err(),
@@ -1132,6 +1260,42 @@ mod deserialize_validation_tests {
         assert!(
             postcard::from_bytes::<Tuple>(&bytes).is_err(),
             "postcard accepted a non-conforming tuple"
+        );
+        let values = postcard::to_allocvec(&forged.values).unwrap();
+        assert!(
+            decode_values(&values).is_err(),
+            "the values seed accepted a non-conforming tuple"
+        );
+    }
+
+    /// Decodes the values of a tuple of [`id_heading`].
+    fn decode_values(bytes: &[u8]) -> Result<Tuple, postcard::Error> {
+        let mut deserializer = postcard::Deserializer::from_bytes(bytes);
+        Tuple::values_seed(&id_heading()).deserialize(&mut deserializer)
+    }
+
+    #[test]
+    fn values_seed_round_trips_a_tuple() {
+        let t = tuple! { id: 1i64 };
+        let bytes = postcard::to_allocvec(&t.values().to_map()).unwrap();
+        assert_eq!(decode_values(&bytes).unwrap(), t);
+        let json = serde_json::to_string(&t.values().to_map()).unwrap();
+        let mut deserializer = serde_json::Deserializer::from_str(&json);
+        let seed = Tuple::values_seed(t.tuple_type_arc());
+        assert_eq!(seed.deserialize(&mut deserializer).unwrap(), t);
+    }
+
+    #[test]
+    fn the_wire_format_is_a_heading_and_a_map() {
+        let t = tuple! { id: 1i64 };
+        let wire = forged(&[("id", ScalarValue::Int(1))]);
+        assert_eq!(
+            postcard::to_allocvec(&t).unwrap(),
+            postcard::to_allocvec(&wire).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_string(&t).unwrap(),
+            serde_json::to_string(&wire).unwrap()
         );
     }
 

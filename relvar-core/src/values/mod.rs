@@ -59,6 +59,7 @@
 pub(crate) mod relation;
 pub(crate) mod scalar;
 pub(crate) mod tuple;
+pub(crate) mod tuple_values;
 
 /// Waymaker-style arena value layer: zero-alloc values (v0.8).
 ///
@@ -80,3 +81,4 @@ pub use relation::RelationError;
 pub use scalar::ScalarValue;
 pub use tuple::Tuple;
 pub use tuple::TupleError;
+pub use tuple_values::{TupleValues, TupleValuesIter};

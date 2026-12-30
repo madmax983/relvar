@@ -46,6 +46,7 @@
 
 use crate::collections::HashMap;
 use crate::types::{RelationType, ScalarType, TupleType};
+use crate::values::tuple_values::Layout;
 use crate::values::{Relation, ScalarValue, Tuple};
 use alloc::string::String;
 use alloc::string::ToString;
@@ -626,8 +627,8 @@ impl Relation {
     ) -> Result<Relation, SummarizeError> {
         self.validate_grouping_attributes(group_by)?;
         let result_heading = self.build_result_heading(group_by, aggregations)?;
-        let result_rel_type = RelationType::new(result_heading.clone());
         let result_heading_arc = alloc::sync::Arc::new(result_heading);
+        let result_rel_type = RelationType::new(result_heading_arc.clone());
 
         let groups = self.group_tuples(group_by)?;
 
@@ -652,24 +653,31 @@ impl Relation {
     ) -> Result<crate::collections::HashSet<Tuple>, SummarizeError> {
         let mut result_tuples = crate::collections::HashSet::with_capacity(groups.len());
 
+        // An attribute of the result is a grouping attribute or the result
+        // of an aggregation, never both (`build_result_heading`).
+        let layout = Layout::new(result_heading_arc.clone(), |name| {
+            let of_group = |i| (true, i);
+            let of_aggregation = |i| (false, i);
+            let aggregation = || aggregations.iter().position(|agg| agg.result_name == name);
+            group_by
+                .iter()
+                .position(|attr| *attr == name)
+                .map(of_group)
+                .or_else(|| aggregation().map(of_aggregation))
+        });
+
         for (key, group_tuples) in groups {
-            let mut values = alloc::collections::BTreeMap::new();
-
-            // Add grouping attribute values
-            for (i, &attr_str) in group_by.iter().enumerate() {
-                values.insert(attr_str.to_string(), (*key[i]).clone());
-            }
-
-            // Compute aggregations
-            for agg in aggregations.iter() {
-                let agg_value = agg.compute(group_tuples)?;
-                values.insert(agg.result_name.clone(), agg_value);
-            }
-
-            // Using new_unchecked avoids O(N) validation per tuple where N is degree,
-            // since we've already validated the grouping and aggregation attributes
-            let tuple = Tuple::new_unchecked(result_heading_arc.clone(), values);
-            result_tuples.insert(tuple);
+            let aggregates = aggregations
+                .iter()
+                .map(|agg| agg.compute(group_tuples))
+                .collect::<Result<Vec<_>, _>>()?;
+            result_tuples.insert(layout.build(|&(of_group, i)| {
+                if of_group {
+                    key[i].clone()
+                } else {
+                    aggregates[i].clone()
+                }
+            }));
         }
         Ok(result_tuples)
     }

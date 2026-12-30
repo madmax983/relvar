@@ -34,10 +34,10 @@
 
 use crate::error::DatabaseError;
 use crate::types::{RelationType, TupleType};
-use crate::values::{Relation, Tuple};
+use crate::values::Relation;
+use crate::values::tuple_values::{Layout, take_value};
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use thiserror::Error;
 
 /// Errors that can occur during projection.
@@ -147,15 +147,16 @@ impl Relation {
             return Ok(self.clone());
         }
 
-        let new_rel_type = RelationType::new(new_heading.clone());
-
         // Share the heading via Arc to avoid cloning it for every tuple
         let shared_heading = Arc::new(new_heading);
+        let new_rel_type = RelationType::new(Arc::clone(&shared_heading));
 
         // Project each tuple
-        let projected_tuples = self
-            .tuples()
-            .map(|tuple| project_tuple_values(tuple, &shared_heading));
+        let layout = projection_layout(self.relation_type().heading(), &shared_heading);
+        let projected_tuples = self.tuples().map(|tuple| {
+            let values = tuple.positional();
+            layout.build(|&position| values[position].clone())
+        });
 
         // Duplicates are automatically removed when creating the relation
         // Safety: projected_tuples use shared_heading which matches new_rel_type.heading()
@@ -167,8 +168,8 @@ impl Relation {
 
     /// Projects this relation onto a subset of attributes, consuming the relation.
     ///
-    /// This is an optimized version of `project` that avoids allocating a new
-    /// collection by mutating the tuples in-place when possible.
+    /// This is an optimized version of `project` that moves the kept values
+    /// of tuples nothing else shares instead of cloning them.
     ///
     /// # Errors
     ///
@@ -200,12 +201,14 @@ impl Relation {
             return Ok(self);
         }
 
-        let new_rel_type = RelationType::new(new_heading.clone());
         let shared_heading = Arc::new(new_heading);
+        let new_rel_type = RelationType::new(Arc::clone(&shared_heading));
 
-        let projected_tuples = self
-            .into_iter()
-            .map(|tuple| project_tuple_values_owned(tuple, &shared_heading));
+        let layout = projection_layout(self.relation_type().heading(), &shared_heading);
+        let projected_tuples = self.into_iter().map(|tuple| {
+            let mut values = tuple.into_positional();
+            layout.build(|&position| take_value(&mut values, position))
+        });
 
         Ok(Relation::from_tuples_unchecked(
             new_rel_type,
@@ -214,73 +217,11 @@ impl Relation {
     }
 }
 
-/// Helper function to project values from a source tuple based on a target heading.
-///
-/// Optimization: Uses synchronized iteration (merge-join style) between source tuple values
-/// and result heading attributes. Both are sorted BTreeMaps (or iterate in sorted order).
-/// This avoids O(log N) lookup for each attribute, reducing complexity from O(M log N) to O(N).
-fn project_tuple_values(source_tuple: &Tuple, target_heading: &Arc<TupleType>) -> Tuple {
-    // Optimization: Uses synchronized iteration (merge-sort style) between source tuple values
-    // and result heading attributes. Both are sorted BTreeMaps.
-    // This avoids O(log K) lookup for each attribute, reducing complexity from O(N log K) to O(N + K).
-    let mut tuple_iter = source_tuple.values().iter();
-    let mut heading_iter = target_heading.attributes().iter();
-
-    let mut current_tuple = tuple_iter.next();
-    let mut current_heading = heading_iter.next();
-
-    let mut result_items = Vec::with_capacity(target_heading.degree());
-
-    while let (Some((t_attr, t_val)), Some((h_attr, _))) = (current_tuple, current_heading) {
-        use core::cmp::Ordering;
-        match t_attr.cmp(h_attr) {
-            Ordering::Equal => {
-                result_items.push((t_attr.clone(), t_val.clone()));
-                current_tuple = tuple_iter.next();
-                current_heading = heading_iter.next();
-            }
-            Ordering::Less => {
-                current_tuple = tuple_iter.next();
-            }
-            Ordering::Greater => {
-                current_heading = heading_iter.next();
-            }
-        }
-    }
-
-    let values = alloc::collections::BTreeMap::from_iter(result_items);
-
-    // Safety: We constructed values exactly from attributes present in new_heading
-    // derived from the source relation schema, so types match by definition.
-    Tuple::new_unchecked(target_heading.clone(), values)
-}
-
-fn project_tuple_values_owned(source_tuple: Tuple, target_heading: &Arc<TupleType>) -> Tuple {
-    // Optimization: Retain only the attributes present in the target heading
-    // using a merge-sort style iteration. Both are sorted BTreeMaps.
-    let mut values = source_tuple.into_values();
-    let mut heading_iter = target_heading.attributes().keys().peekable();
-
-    values.retain(|k, _| {
-        while let Some(&h_attr) = heading_iter.peek() {
-            use core::cmp::Ordering;
-            match h_attr.cmp(k) {
-                Ordering::Less => {
-                    heading_iter.next();
-                }
-                Ordering::Equal => {
-                    return true;
-                }
-                Ordering::Greater => {
-                    return false;
-                }
-            }
-        }
-        false
-    });
-
-    // Safety: We retained only attributes present in target_heading
-    Tuple::new_unchecked(target_heading.clone(), values)
+/// How to build the projection of a tuple of `source` onto
+/// `target_heading`, whose attributes are all in `source`.
+fn projection_layout(source: &TupleType, target_heading: &Arc<TupleType>) -> Layout<usize> {
+    let source = source.attributes();
+    Layout::new(Arc::clone(target_heading), |name| source.position(name))
 }
 
 #[cfg(test)]

@@ -42,11 +42,13 @@
 //! assert_eq!(employee_type.degree(), 3);
 //! ```
 
+pub(crate) mod attributes;
 pub mod operators;
 pub(crate) mod relation_type;
 pub(crate) mod scalar;
 pub(crate) mod tuple_type;
 
+pub use attributes::Attributes;
 pub use operators::{OperatorError, OperatorRegistry, OperatorSignature, RegisteredOperator};
 pub use relation_type::RelationType;
 pub use scalar::ScalarType;

@@ -14,6 +14,10 @@
 //! and, depending on the seed's fault profile, fails reads, writes, flushes
 //! and device opens.
 //!
+//! A seed also picks how the engine keeps relvar values in memory
+//! (ADR 0013): not at all, or with every cached read checked against a heap
+//! scan, or neither, so faults hit both ways of reading.
+//!
 //! A reference model tracks the committed database. After every step, and
 //! after every recovery, the engine must agree with it:
 //!
@@ -189,6 +193,41 @@ impl Profile {
     }
 }
 
+/// How one seed's engine keeps relvar values in memory (ADR 0013).
+#[derive(Debug, Clone, Copy)]
+enum CacheMode {
+    /// Not at all: every read scans the heap.
+    Off,
+    /// With the default capacity.
+    On,
+    /// With the default capacity, each cached read checked against a scan.
+    Checked,
+    /// Checked, and too small for every relvar at once.
+    Small,
+}
+
+impl CacheMode {
+    /// From the seed itself, not its random stream, so that seeds recorded
+    /// before the cache existed still replay the same workload.
+    fn of(seed: u64) -> Self {
+        match seed / 5 % 4 {
+            0 => Self::Off,
+            1 => Self::On,
+            2 => Self::Checked,
+            _ => Self::Small,
+        }
+    }
+
+    fn apply(self, engine: &mut Engine) {
+        match self {
+            Self::Off => engine.set_value_cache_capacity(0),
+            Self::On | Self::Checked => {}
+            Self::Small => engine.set_value_cache_capacity(ID_RANGE as usize / 2),
+        }
+        engine.set_value_cache_check(matches!(self, Self::Checked | Self::Small));
+    }
+}
+
 /// A live transaction in the model.
 struct Live {
     handle: PersistentSnapshot,
@@ -212,6 +251,7 @@ struct Sim {
     /// Whether heaps keep almost no changed page in memory, so that pages of
     /// live transactions reach the disk all the time.
     eager_write_back: bool,
+    value_cache: CacheMode,
     /// The committed database.
     committed: Db,
     slots: [Option<Live>; SLOTS],
@@ -259,6 +299,7 @@ impl Sim {
             engine: None,
             policy,
             eager_write_back,
+            value_cache: CacheMode::of(seed),
             committed: Db::new(),
             slots: [None, None, None],
             uncertain: None,
@@ -270,6 +311,7 @@ impl Sim {
         sim.world.set_faults_enabled(false);
         let mut engine = PersistentEngine::open_on(sim.world.provider()).expect("open");
         engine.set_auto_checkpoint(policy);
+        sim.value_cache.apply(&mut engine);
         if eager_write_back {
             engine.set_heap_write_back_threshold(1);
         }
@@ -280,8 +322,10 @@ impl Sim {
         sim.engine = Some(engine);
         sim.world.set_faults_enabled(true);
         sim.note(format!(
-            "profile {:?}, policy {policy:?}, eager write-back {eager_write_back}",
-            Profile::of(seed)
+            "profile {:?}, policy {policy:?}, eager write-back {eager_write_back}, \
+             value cache {:?}",
+            Profile::of(seed),
+            sim.value_cache
         ));
         sim
     }
@@ -695,6 +739,7 @@ impl Sim {
             match PersistentEngine::open_on(self.world.provider()) {
                 Ok(mut engine) => {
                     engine.set_auto_checkpoint(self.policy);
+                    self.value_cache.apply(&mut engine);
                     if self.eager_write_back {
                         engine.set_heap_write_back_threshold(1);
                     }

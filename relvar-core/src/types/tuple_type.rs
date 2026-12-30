@@ -24,8 +24,7 @@
 //! assert!(employee_type.has_attribute("emp_id"));
 //! ```
 
-use crate::types::ScalarType;
-use alloc::collections::BTreeMap;
+use crate::types::{Attributes, ScalarType};
 use alloc::string::String;
 use serde::{Deserialize, Serialize};
 
@@ -38,8 +37,8 @@ use serde::{Deserialize, Serialize};
 /// # Attribute Ordering
 ///
 /// Per TTM Proscription 4, attributes have no inherent ordering. They are
-/// identified solely by name. The implementation uses `BTreeMap` which
-/// maintains an internal order for deterministic iteration and hashing,
+/// identified solely by name. The implementation keeps them sorted by name
+/// (see [`Attributes`]), an internal order for deterministic iteration and hashing,
 /// but this order is an implementation detail and should not be relied upon
 /// for semantic meaning.
 ///
@@ -69,7 +68,7 @@ use serde::{Deserialize, Serialize};
 #[serde(try_from = "TupleTypeUnchecked")]
 pub struct TupleType {
     /// The attributes of this tuple type, mapping names to scalar types.
-    attributes: BTreeMap<String, ScalarType>,
+    attributes: Attributes,
 }
 
 impl TupleType {
@@ -99,7 +98,7 @@ impl TupleType {
     /// ```
     pub fn new() -> Self {
         Self {
-            attributes: BTreeMap::new(),
+            attributes: Attributes::default(),
         }
     }
 
@@ -319,7 +318,7 @@ impl TupleType {
     /// assert_eq!(map.len(), 1);
     /// assert_eq!(map.get("id"), Some(&ScalarType::Int));
     /// ```
-    pub fn attributes(&self) -> &BTreeMap<String, ScalarType> {
+    pub fn attributes(&self) -> &Attributes {
         &self.attributes
     }
 }
@@ -328,7 +327,7 @@ impl TupleType {
 /// handed out (same field names, so the serialized format is unchanged).
 #[derive(Deserialize)]
 struct TupleTypeUnchecked {
-    attributes: BTreeMap<String, ScalarType>,
+    attributes: Attributes,
 }
 
 impl TryFrom<TupleTypeUnchecked> for TupleType {
@@ -366,7 +365,7 @@ impl PartialOrd for TupleType {
 /// carry them, can be sorted canonically.
 impl Ord for TupleType {
     fn cmp(&self, other: &Self) -> core::cmp::Ordering {
-        // `BTreeMap` iterates in attribute-name order, so equal maps yield
+        // `Attributes` iterates in attribute-name order, so equal maps yield
         // equal pair sequences and vice versa.
         self.degree()
             .cmp(&other.degree())
@@ -379,7 +378,7 @@ impl core::hash::Hash for TupleType {
         // Hash the count first
         self.attributes.len().hash(state);
 
-        // Since BTreeMap iterates in sorted order, we can hash directly
+        // Since the attributes iterate in sorted order, we can hash directly
         // without collecting and sorting first.
         for (name, ty) in &self.attributes {
             name.hash(state);
@@ -391,6 +390,7 @@ impl core::hash::Hash for TupleType {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::collections::BTreeMap;
 
     #[test]
     fn test_tuple_type_defined_by_attributes() {
@@ -578,8 +578,8 @@ mod tests {
     fn deserialize_rejects_heading_deeper_than_max_depth() {
         let max = crate::types::MAX_TYPE_DEPTH;
         // Forged directly: the constructor would (rightly) panic.
-        let mut attributes = BTreeMap::new();
-        attributes.insert(String::from("a"), scalar_of_depth(max));
+        let attributes =
+            Attributes::from(BTreeMap::from([(String::from("a"), scalar_of_depth(max))]));
         let too_deep = TupleType {
             attributes: attributes.clone(),
         };
