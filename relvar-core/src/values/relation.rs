@@ -613,6 +613,31 @@ impl Relation {
         Ok(Arc::make_mut(&mut self.body).insert(tuple))
     }
 
+    /// Removes a tuple from the relation value.
+    ///
+    /// Returns whether the relation contained it. Costs O(1), except that
+    /// the first write to a body shared with a clone copies it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use relvar_core::tuple;
+    /// use relvar_core::types::{RelationType, ScalarType, TupleType};
+    /// use relvar_core::values::Relation;
+    ///
+    /// let heading = TupleType::new().with_attribute("id", ScalarType::Int);
+    /// let mut relation = Relation::new(RelationType::new(heading));
+    /// relation.insert(tuple! { id: 1i64 }).unwrap();
+    ///
+    /// assert!(relation.remove(&tuple! { id: 1i64 }));
+    /// assert!(!relation.remove(&tuple! { id: 1i64 }));
+    /// assert!(relation.is_empty());
+    /// ```
+    pub fn remove(&mut self, tuple: &Tuple) -> bool {
+        // Look first: a miss must not copy a shared body.
+        self.body.contains(tuple) && Arc::make_mut(&mut self.body).remove(tuple)
+    }
+
     /// Checks if the relation contains a specific tuple.
     ///
     /// # Arguments

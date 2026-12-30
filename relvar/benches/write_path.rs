@@ -9,6 +9,7 @@
 use criterion::{BatchSize, Criterion, Throughput, black_box, criterion_group, criterion_main};
 use relvar::constraints::{KeyConstraints, PrimaryKey};
 use relvar::{PersistentEngine, RelationType, ScalarType, ScalarValue, Tuple, TupleType, tuple};
+use std::cell::RefCell;
 use std::time::Duration;
 use tempfile::TempDir;
 
@@ -126,12 +127,26 @@ fn bench_point_change(c: &mut Criterion) {
             .unwrap()
         });
     });
-    let mut gone = 0;
+    // An untimed insert adds the tuple that the next delete removes, so every
+    // delete finds one tuple among `SIZE`.
+    let db = RefCell::new(db);
+    let mut id = SIZE;
     c.bench_function("write_path/point_delete", |b| {
-        b.iter(|| {
-            gone += 1;
-            db.delete("EMP", |tuple| is_employee(tuple, gone)).unwrap()
-        });
+        b.iter_batched(
+            || {
+                id += 1;
+                db.borrow_mut().insert("EMP", employee(id)).unwrap();
+                id
+            },
+            |id| {
+                let deleted = db
+                    .borrow_mut()
+                    .delete("EMP", |tuple| is_employee(tuple, id))
+                    .unwrap();
+                assert_eq!(deleted, 1);
+            },
+            BatchSize::PerIteration,
+        );
     });
 }
 

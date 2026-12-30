@@ -53,7 +53,9 @@ use relvar_core::tuple;
 use relvar_core::types::{RelationType, ScalarType, TupleType};
 use relvar_core::values::Relation;
 use relvar_storage::PersistentEngine;
-use relvar_storage::persistent_engine::{AutoCheckpoint, PersistentSnapshot};
+use relvar_storage::persistent_engine::{
+    AutoCheckpoint, DEFAULT_VALUE_CACHE_TUPLES, PersistentSnapshot,
+};
 use stateright::{Checker, Model, Property};
 
 /// The relvar under test (heading `{id: Int}`).
@@ -258,6 +260,8 @@ struct EngineModel {
     depth: usize,
     /// The engine's automatic checkpoint policy.
     policy: AutoCheckpoint,
+    /// Tuples the engine may keep in memory as relvar values (ADR 0013).
+    value_cache: usize,
 }
 
 /// The heading of [`RELVAR`].
@@ -290,10 +294,11 @@ fn scratch_dir() -> tempfile::TempDir {
 
 /// Replays a history on a real engine and checks every step against the
 /// model. Returns a description of the first divergence.
-fn replay(history: &[Action], policy: AutoCheckpoint) -> Result<(), String> {
+fn replay(history: &[Action], policy: AutoCheckpoint, value_cache: usize) -> Result<(), String> {
     let dir = scratch_dir();
     let mut engine = PersistentEngine::open(dir.path()).map_err(|e| format!("open: {e}"))?;
     engine.set_auto_checkpoint(policy);
+    engine.set_value_cache_capacity(value_cache);
     engine
         .create_relation(RELVAR, rel_type())
         .map_err(|e| format!("create: {e}"))?;
@@ -311,6 +316,7 @@ fn replay(history: &[Action], policy: AutoCheckpoint) -> Result<(), String> {
             drop(engine);
             engine = PersistentEngine::open(dir.path()).map_err(|e| format!("reopen: {e}"))?;
             engine.set_auto_checkpoint(policy);
+            engine.set_value_cache_capacity(value_cache);
             Ok(())
         } else {
             run(&mut engine, &mut handles, action)
@@ -519,7 +525,11 @@ impl Model for EngineModel {
     fn properties(&self) -> Vec<Property<Self>> {
         vec![Property::always(
             "engine refines the transaction model",
-            |model: &EngineModel, state: &State| match replay(&state.history, model.policy) {
+            |model: &EngineModel, state: &State| match replay(
+                &state.history,
+                model.policy,
+                model.value_cache,
+            ) {
                 Ok(()) => true,
                 Err(e) => {
                     eprintln!("divergence for {:?}: {e}", state.history);
@@ -531,20 +541,24 @@ impl Model for EngineModel {
 }
 
 /// Explores every history up to the depth bound with the engine on
-/// `policy`.
-fn model_check(policy: AutoCheckpoint) {
+/// `policy`, keeping up to `value_cache` tuples in memory.
+fn model_check(policy: AutoCheckpoint, value_cache: usize) {
     let depth = std::env::var("RELVAR_MODEL_CHECK_DEPTH")
         .ok()
         .and_then(|d| d.parse().ok())
         .unwrap_or(5);
-    let checker = EngineModel { depth, policy }
-        .checker()
-        .threads(std::thread::available_parallelism().map_or(1, |n| n.get()))
-        .spawn_bfs()
-        .join();
+    let checker = EngineModel {
+        depth,
+        policy,
+        value_cache,
+    }
+    .checker()
+    .threads(std::thread::available_parallelism().map_or(1, |n| n.get()))
+    .spawn_bfs()
+    .join();
     checker.assert_properties();
     eprintln!(
-        "model check ({policy:?}): depth {depth}, {} states",
+        "model check ({policy:?}, value cache {value_cache}): depth {depth}, {} states",
         checker.unique_state_count()
     );
     assert!(checker.unique_state_count() > 1);
@@ -553,7 +567,14 @@ fn model_check(policy: AutoCheckpoint) {
 /// Checkpoints only when the history says so.
 #[test]
 fn persistent_engine_refines_snapshot_isolation_model() {
-    model_check(AutoCheckpoint::Disabled);
+    model_check(AutoCheckpoint::Disabled, 0);
+}
+
+/// Reads are answered from the value cache whenever it knows (ADR 0013).
+/// The other checks turn it off, so that every read there is of the heap.
+#[test]
+fn persistent_engine_refines_the_model_with_cached_values() {
+    model_check(AutoCheckpoint::Disabled, DEFAULT_VALUE_CACHE_TUPLES);
 }
 
 /// A one-byte threshold: every commit or rollback that leaves nothing live
@@ -561,5 +582,5 @@ fn persistent_engine_refines_snapshot_isolation_model() {
 /// engine cut on its own.
 #[test]
 fn persistent_engine_refines_the_model_with_automatic_checkpoints() {
-    model_check(AutoCheckpoint::AtWalBytes(NonZeroU64::MIN));
+    model_check(AutoCheckpoint::AtWalBytes(NonZeroU64::MIN), 0);
 }

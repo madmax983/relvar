@@ -707,6 +707,14 @@ impl<P: DeviceProvider> StorageManager<P> {
         self.heap_files.values().any(HeapFile::has_lost_writes)
     }
 
+    /// [`has_lost_writes`](Self::has_lost_writes) for the heap of relation
+    /// `name` alone: every read of it fails then.
+    pub(crate) fn heap_has_lost_writes(&self, name: &str) -> bool {
+        self.heap_files
+            .get(name)
+            .is_some_and(HeapFile::has_lost_writes)
+    }
+
     /// Recovery undo pass over every relation: physically removes versions
     /// created by non-committed transactions and clears deletion marks
     /// left by non-committed transactions. Modified heaps are synced.

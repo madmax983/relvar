@@ -97,3 +97,5 @@ trunk beyond the noise between identical runs.
 - The hash of a tuple changed. It was never stored or documented.
 - Finding the tuples to change is still a scan. An access path for
   predicates over keys is separate work.
+  [ADR 0013](0013-keep-current-values-in-memory.md) later made that scan read
+  memory instead of the heap.

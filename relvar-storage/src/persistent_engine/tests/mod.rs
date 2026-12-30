@@ -18,4 +18,5 @@ mod redo;
 mod torn_pages;
 mod torture;
 mod transaction;
+mod value_cache;
 mod wal_tail;
